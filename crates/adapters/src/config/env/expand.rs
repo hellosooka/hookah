@@ -117,15 +117,6 @@ pub fn may_match_tree(pattern: &str, dir: &str, windows: bool) -> bool {
     }
 }
 
-/// Whether a single path-segment pattern (with optional `*` / `?`) matches `segment`.
-pub fn matches_segment(pattern: &str, segment: &str, windows: bool) -> bool {
-    if windows {
-        wildcard(&pattern.to_lowercase(), &segment.to_lowercase())
-    } else {
-        wildcard(pattern, segment)
-    }
-}
-
 /// Whether `pat` can match some path that starts with `dir`.
 fn segments_prefix(pat: &[&str], dir: &[&str]) -> bool {
     let Some((d, d_tail)) = dir.split_first() else {

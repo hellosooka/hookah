@@ -27,7 +27,7 @@ use hookah_domain::model::ModelFilter;
 
 pub use runner::ProjectEnvRunner;
 
-use expand::{Context, expand, matches, matches_segment, may_match_tree};
+use expand::{Context, expand, matches, may_match_tree};
 
 /// Project config file shared with the team.
 pub const PROJECT_FILE: &str = ".hookah.toml";
@@ -297,6 +297,12 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
                 continue;
             }
             any_section_restricted = true;
+            if section.path.contains("{root}") || section.path.contains("{git_root}") {
+                // `{root}` and `{git_root}` can bind to any nested config or Git root, including
+                // one nested inside a directory normally skipped by `SKIP_SCAN_DIRS`.
+                unpruned.all = true;
+                continue;
+            }
             let expanded = expand(&section.path, &ctx);
             // If a static pattern already matched `resolved.root` and `resolved` stayed `All`, a
             // later static section matching `resolved.root` (and thus every descendant) overrode it.
@@ -304,7 +310,6 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
                 !any_dynamic && matches(&expanded, &root_text, host.windows);
             if !already_overridden_at_root {
                 unpruned.tree_patterns.push(expanded);
-                collect_dynamic_unpruned(&section.path, &ctx, host.windows, &mut unpruned);
             }
         }
         // Without an enclosing config or Git root, unmarked directories can match user project
@@ -318,7 +323,6 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
 #[derive(Default)]
 struct Unpruned {
     tree_patterns: Vec<String>,
-    suffix_patterns: Vec<String>,
     all: bool,
 }
 
@@ -327,49 +331,13 @@ impl Unpruned {
         if self.all {
             return true;
         }
-        if self.tree_patterns.is_empty() && self.suffix_patterns.is_empty() {
+        if self.tree_patterns.is_empty() {
             return false;
         }
         let sub_text = text(sub);
         self.tree_patterns
             .iter()
             .any(|p| may_match_tree(p, &sub_text, windows))
-            || self
-                .suffix_patterns
-                .iter()
-                .any(|p| matches(p, &sub_text, windows))
-    }
-}
-
-fn collect_dynamic_unpruned(raw_path: &str, ctx: &Context, windows: bool, out: &mut Unpruned) {
-    let tail_start = [("{root}", 6usize), ("{git_root}", 10usize)]
-        .into_iter()
-        .filter_map(|(tok, len)| raw_path.rfind(tok).map(|idx| idx + len))
-        .max();
-    let Some(start) = tail_start else {
-        return;
-    };
-    let tail = expand(&raw_path[start..], ctx)
-        .replace('\\', "/")
-        .trim_matches('/')
-        .to_string();
-    if tail.is_empty() {
-        return;
-    }
-    let segs: Vec<&str> = tail.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.contains(&"**") {
-        out.all = true;
-        return;
-    }
-    for (i, seg) in segs.iter().enumerate() {
-        if i + 1 == segs.len()
-            || SKIP_SCAN_DIRS
-                .iter()
-                .any(|skip| matches_segment(seg, skip, windows))
-        {
-            out.suffix_patterns
-                .push(format!("**/{}", segs[..=i].join("/")));
-        }
     }
 }
 
@@ -407,7 +375,8 @@ fn scan_nested_model_filter(
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut subdirs = Vec::new();
+        let mut normal_subdirs = Vec::new();
+        let mut skipped_subdirs = Vec::new();
         let mut marks_root = false;
         for entry in entries.flatten() {
             let Ok(kind) = entry.file_type() else {
@@ -415,6 +384,9 @@ fn scan_nested_model_filter(
             };
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
+                if !kind.is_symlink() && kind.is_dir() {
+                    normal_subdirs.push(entry.path());
+                }
                 continue;
             };
             match name_str {
@@ -424,8 +396,10 @@ fn scan_nested_model_filter(
                 ".git" => marks_root |= !kind.is_symlink() || entry.path().exists(),
                 _ if !kind.is_symlink() && kind.is_dir() => {
                     let path = entry.path();
-                    if !SKIP_SCAN_DIRS.contains(&name_str) || unpruned.allows(&path, host.windows) {
-                        subdirs.push(path);
+                    if !SKIP_SCAN_DIRS.contains(&name_str) {
+                        normal_subdirs.push(path);
+                    } else if unpruned.allows(&path, host.windows) {
+                        skipped_subdirs.push(path);
                     }
                 }
                 _ => {}
@@ -438,7 +412,12 @@ fn scan_nested_model_filter(
             return true;
         }
         let child_check = check_unmarked && !marks_root;
-        for sub in subdirs.into_iter().rev() {
+        // Visit normal directories before unpruned skipped directories so common project roots are
+        // found before walking dependency or build directories.
+        for sub in skipped_subdirs.into_iter().rev() {
+            stack.push((sub, depth + 1, child_check));
+        }
+        for sub in normal_subdirs.into_iter().rev() {
             stack.push((sub, depth + 1, child_check));
         }
     }
@@ -904,6 +883,18 @@ mod tests {
             .unwrap();
             assert!(!has_model_filter_in_tree(&t.0, &h), "override {pat}");
         }
+
+        // A `{git_root}/tool` rule also reaches a nested Git checkout rooted inside `bin/`.
+        fs::create_dir(t.0.join("bin").join(".git")).unwrap();
+        let nested_rule = "[[project]]\npath = \"{git_root}/tool\"\nmodels = [\"gemini-*\"]\n";
+        fs::write(&config, nested_rule).unwrap();
+        assert!(has_model_filter_in_tree(&t.0, &h));
+        fs::write(
+            &config,
+            format!("{nested_rule}[[project]]\npath = {tool_slash:?}\nmodels = [\"*\"]\n"),
+        )
+        .unwrap();
+        assert!(!has_model_filter_in_tree(&t.0, &h));
     }
 
     #[test]
