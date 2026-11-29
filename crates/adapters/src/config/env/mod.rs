@@ -270,8 +270,8 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
         .and_then(|content| file::parse(&content).ok());
     let mut check_unmarked = false;
     let mut unpruned = Unpruned::default();
-    let home = host.home();
     if let Some(parsed) = user_parsed {
+        let home = host.home();
         let user_text = resolved.user_config.as_deref().map(text);
         let (root_text, git_text) = (text(&resolved.root), text(&resolved.git_root));
         let ctx = Context {
@@ -298,16 +298,13 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
                 continue;
             }
             any_section_restricted = true;
+            if let Some(user_text) = &user_text {
+                unpruned
+                    .rule_sources
+                    .push(format!("{user_text} [[project]] path = {:?}", section.path));
+            }
             if section.path.contains("{root}") || section.path.contains("{git_root}") {
-                // Dynamic `{root}` / `{git_root}` rules are expanded against each directory's
-                // effective roots during the walk, and when exploring inside an otherwise skipped
-                // directory only matches whose effective source is one of these rules count.
-                unpruned.dynamic_patterns.push(section.path.clone());
-                if let Some(user_text) = &user_text {
-                    unpruned
-                        .dynamic_sources
-                        .push(format!("{user_text} [[project]] path = {:?}", section.path));
-                }
+                unpruned.has_dynamic = true;
                 continue;
             }
             let expanded = expand(&section.path, &ctx);
@@ -324,71 +321,30 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
         // filter.
         check_unmarked = resolved.root == dir && (top_restricted || any_section_restricted);
     }
-    let scan = ScanContext {
-        host,
-        home: home.as_deref(),
-        unpruned: &unpruned,
-    };
-    scan_nested_model_filter(
-        &dir,
-        &resolved.root,
-        &resolved.git_root,
-        check_unmarked,
-        &scan,
-    )
+    scan_nested_model_filter(&dir, host, check_unmarked, &unpruned)
 }
 
 #[derive(Default)]
 struct Unpruned {
     static_patterns: Vec<String>,
-    dynamic_patterns: Vec<String>,
-    dynamic_sources: Vec<String>,
+    has_dynamic: bool,
+    rule_sources: Vec<String>,
 }
 
 impl Unpruned {
-    fn allows(
-        &self,
-        sub: &Path,
-        root: &Path,
-        git_root: &Path,
-        home: Option<&str>,
-        host: &Host,
-    ) -> bool {
-        if self.static_patterns.is_empty() && self.dynamic_patterns.is_empty() {
+    fn allows_static(&self, sub: &Path, windows: bool) -> bool {
+        if self.static_patterns.is_empty() {
             return false;
         }
         let sub_text = text(sub);
-        if self
-            .static_patterns
+        self.static_patterns
             .iter()
-            .any(|p| may_match_tree(p, &sub_text, host.windows))
-        {
-            return true;
-        }
-        if self.dynamic_patterns.is_empty() {
-            return false;
-        }
-        let (root_text, git_text) = (text(root), text(git_root));
-        let ctx = Context {
-            home,
-            root: &root_text,
-            git_root: &git_text,
-            var: &*host.var,
-        };
-        self.dynamic_patterns
-            .iter()
-            .any(|raw| may_match_tree(&expand(raw, &ctx), &sub_text, host.windows))
+            .any(|p| may_match_tree(p, &sub_text, windows))
     }
 
-    fn matches_dynamic_source(&self, source: Option<&str>) -> bool {
-        source.is_some_and(|s| self.dynamic_sources.iter().any(|ds| ds == s))
+    fn matches_rule_source(&self, source: Option<&str>) -> bool {
+        source.is_some_and(|s| self.rule_sources.iter().any(|rs| rs == s))
     }
-}
-
-struct ScanContext<'a> {
-    host: &'a Host,
-    home: Option<&'a str>,
-    unpruned: &'a Unpruned,
 }
 
 const SKIP_SCAN_DIRS: &[&str] = &[
@@ -445,27 +401,17 @@ fn is_skipped_dir(parent: &Path, entry_path: &Path, name: &str, windows: bool) -
 
 fn scan_nested_model_filter(
     start: &Path,
-    initial_root: &Path,
-    initial_git_root: &Path,
+    host: &Host,
     check_unmarked: bool,
-    scan: &ScanContext<'_>,
+    unpruned: &Unpruned,
 ) -> bool {
-    let mut stack = vec![(
-        start.to_path_buf(),
-        0usize,
-        check_unmarked,
-        initial_root.to_path_buf(),
-        initial_git_root.to_path_buf(),
-        false,
-    )];
-    while let Some((dir, depth, check_unmarked, cur_root, cur_git_root, dynamic_only)) = stack.pop()
-    {
+    let mut stack = vec![(start.to_path_buf(), 0usize, check_unmarked, false)];
+    while let Some((dir, depth, check_unmarked, rule_only)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         let mut child_dirs: Vec<(PathBuf, Option<String>)> = Vec::new();
-        let mut marks_config = false;
-        let mut marks_git = false;
+        let mut marks_root = false;
         for entry in entries.flatten() {
             let Ok(kind) = entry.file_type() else {
                 continue;
@@ -478,31 +424,31 @@ fn scan_nested_model_filter(
                 continue;
             };
             if name_str == PROJECT_FILE || name_str == LOCAL_FILE {
-                marks_config |= kind.is_file() || (kind.is_symlink() && entry.path().is_file());
+                marks_root |= kind.is_file() || (kind.is_symlink() && entry.path().is_file());
                 continue;
             }
             let entry_path = entry.path();
             if name_str.eq_ignore_ascii_case(PROJECT_FILE) {
                 let canonical = dir.join(PROJECT_FILE);
                 if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
-                    marks_config = true;
+                    marks_root = true;
                     continue;
                 }
             } else if name_str.eq_ignore_ascii_case(LOCAL_FILE) {
                 let canonical = dir.join(LOCAL_FILE);
                 if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
-                    marks_config = true;
+                    marks_root = true;
                     continue;
                 }
             } else if name_str == ".git" {
-                marks_git |= !kind.is_symlink() || entry_path.exists();
+                marks_root |= !kind.is_symlink() || entry_path.exists();
                 continue;
             } else if name_str.eq_ignore_ascii_case(".git") {
                 let canonical = dir.join(".git");
                 if same_path_entry(&entry_path, &canonical)
                     && (!kind.is_symlink() || canonical.exists())
                 {
-                    marks_git = true;
+                    marks_root = true;
                     continue;
                 }
             }
@@ -510,57 +456,45 @@ fn scan_nested_model_filter(
                 child_dirs.push((entry_path, Some(name_str.to_owned())));
             }
         }
-        let marks_root = marks_config || marks_git;
         if depth > 0 && (marks_root || check_unmarked) {
-            let env = resolve(&dir, scan.host);
+            let env = resolve(&dir, host);
             if !env.models.filter.is_all()
-                && (!dynamic_only
-                    || scan
-                        .unpruned
-                        .matches_dynamic_source(env.models.source.as_deref()))
+                && (!rule_only || unpruned.matches_rule_source(env.models.source.as_deref()))
             {
                 return true;
             }
         }
-        let next_git_root = if marks_git { dir.clone() } else { cur_git_root };
-        let next_root = if marks_root { dir.clone() } else { cur_root };
         let child_check = check_unmarked && !marks_root;
         let mut normal_subdirs = Vec::new();
-        let mut skipped_subdirs = Vec::new();
+        let mut marker_subdirs = Vec::new();
+        let mut rule_subdirs = Vec::new();
         let mut dynamic_subdirs = Vec::new();
         for (path, name_opt) in child_dirs {
             let skipped = name_opt
                 .as_deref()
-                .is_some_and(|n| is_skipped_dir(&dir, &path, n, scan.host.windows));
+                .is_some_and(|n| is_skipped_dir(&dir, &path, n, host.windows));
             if !skipped {
-                normal_subdirs.push((path, dynamic_only));
-            } else if !dynamic_only
-                && (scan
-                    .unpruned
-                    .allows(&path, &next_root, &next_git_root, scan.home, scan.host)
-                    || has_root_marker(&path))
-            {
-                skipped_subdirs.push((path, false));
-            } else if !scan.unpruned.dynamic_sources.is_empty() {
+                normal_subdirs.push((path, rule_only));
+            } else if !rule_only && has_root_marker(&path) {
+                marker_subdirs.push((path, false));
+            } else if unpruned.allows_static(&path, host.windows) {
+                // Entering a skipped directory solely because a `[[project]]` rule may match below
+                // it keeps `rule_only = true`, so unrelated configs inside dependencies stay ignored.
+                rule_subdirs.push((path, true));
+            } else if unpruned.has_dynamic {
                 dynamic_subdirs.push((path, true));
             }
         }
-        // Visit normal directories first, then explicitly unpruned skipped directories, and only
-        // fall back to probing skipped subtrees for dynamic `{root}` / `{git_root}` rules last.
-        for (sub, sub_dynamic_only) in dynamic_subdirs
+        // Visit normal directories first, then skipped dirs that are themselves project/Git roots,
+        // then static rule targets, and finally dynamic `{root}` / `{git_root}` probes.
+        for (sub, sub_rule_only) in dynamic_subdirs
             .into_iter()
             .rev()
-            .chain(skipped_subdirs.into_iter().rev())
+            .chain(rule_subdirs.into_iter().rev())
+            .chain(marker_subdirs.into_iter().rev())
             .chain(normal_subdirs.into_iter().rev())
         {
-            stack.push((
-                sub,
-                depth + 1,
-                child_check,
-                next_root.clone(),
-                next_git_root.clone(),
-                sub_dynamic_only,
-            ));
+            stack.push((sub, depth + 1, child_check, sub_rule_only));
         }
     }
     false
@@ -1104,6 +1038,24 @@ mod tests {
         let cfg = t.write("user.toml", tools_rule);
         let h = host(&[(CONFIG_VAR, &cfg.to_string_lossy())], cfg!(windows));
         assert!(!has_model_filter_in_tree(&t.0, &h));
+
+        // Possible descendant matches inside `node_modules` (dynamic globs, dynamic literals, or
+        // static literals) must not let an unrelated dependency config trigger detection.
+        let root_slash = t.0.to_string_lossy().replace('\\', "/");
+        let static_nm_tools = format!("{root_slash}/node_modules/tools");
+        for pat in [
+            "{git_root}/**/tools",
+            "{git_root}/node_modules/tools",
+            static_nm_tools.as_str(),
+        ] {
+            fs::write(
+                &cfg,
+                format!("[[project]]\npath = {pat:?}\nmodels = [\"gemini-*\"]\n"),
+            )
+            .unwrap();
+            assert!(!has_model_filter_in_tree(&t.0, &h), "unrelated {pat}");
+        }
+        fs::write(&cfg, tools_rule).unwrap();
 
         // A nested checkout deeper inside a skipped directory (`build/sdk/.git`) IS found when
         // `{git_root}/tools` actually matches `build/sdk/tools`, while a later `"*"` override
