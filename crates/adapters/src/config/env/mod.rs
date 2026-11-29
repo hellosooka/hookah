@@ -27,7 +27,7 @@ use hookah_domain::model::ModelFilter;
 
 pub use runner::ProjectEnvRunner;
 
-use expand::{Context, expand, matches};
+use expand::{Context, expand, matches, matches_segment, may_match_tree};
 
 /// Project config file shared with the team.
 pub const PROJECT_FILE: &str = ".hookah.toml";
@@ -269,7 +269,7 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|content| file::parse(&content).ok());
     let mut check_unmarked = false;
-    let mut has_user_glob = false;
+    let mut unpruned = Unpruned::default();
     if let Some(parsed) = user_parsed {
         let home = host.home();
         let (root_text, git_text) = (text(&resolved.root), text(&resolved.git_root));
@@ -283,6 +283,10 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
             .models
             .as_ref()
             .is_some_and(|list| !ModelFilter::from_patterns(list.iter().cloned()).is_all());
+        let any_dynamic = parsed
+            .project
+            .iter()
+            .any(|s| s.path.contains("{root}") || s.path.contains("{git_root}"));
         let mut any_section_restricted = false;
         for section in &parsed.project {
             let restricted = section
@@ -294,20 +298,13 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
             }
             any_section_restricted = true;
             let expanded = expand(&section.path, &ctx);
-            if expanded.contains(['*', '?']) {
-                has_user_glob = true;
-            } else {
-                // Explicitly named user project directories bypass generic directory pruning
-                // (such as `bin` or `out`) and are checked against their effective filter so
-                // later overriding sections still win.
-                let candidate = PathBuf::from(&expanded);
-                if candidate.is_dir()
-                    && let Ok(canon) = dunce::canonicalize(&candidate)
-                    && canon.starts_with(&dir)
-                    && !resolve(&canon, host).models.filter.is_all()
-                {
-                    return true;
-                }
+            // If a static pattern already matched `resolved.root` and `resolved` stayed `All`, a
+            // later static section matching `resolved.root` (and thus every descendant) overrode it.
+            let already_overridden_at_root =
+                !any_dynamic && matches(&expanded, &root_text, host.windows);
+            if !already_overridden_at_root {
+                unpruned.tree_patterns.push(expanded);
+                collect_dynamic_unpruned(&section.path, &ctx, host.windows, &mut unpruned);
             }
         }
         // Without an enclosing config or Git root, unmarked directories can match user project
@@ -315,7 +312,65 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
         // filter.
         check_unmarked = resolved.root == dir && (top_restricted || any_section_restricted);
     }
-    scan_nested_model_filter(&dir, host, check_unmarked, has_user_glob)
+    scan_nested_model_filter(&dir, host, check_unmarked, &unpruned)
+}
+
+#[derive(Default)]
+struct Unpruned {
+    tree_patterns: Vec<String>,
+    suffix_patterns: Vec<String>,
+    all: bool,
+}
+
+impl Unpruned {
+    fn allows(&self, sub: &Path, windows: bool) -> bool {
+        if self.all {
+            return true;
+        }
+        if self.tree_patterns.is_empty() && self.suffix_patterns.is_empty() {
+            return false;
+        }
+        let sub_text = text(sub);
+        self.tree_patterns
+            .iter()
+            .any(|p| may_match_tree(p, &sub_text, windows))
+            || self
+                .suffix_patterns
+                .iter()
+                .any(|p| matches(p, &sub_text, windows))
+    }
+}
+
+fn collect_dynamic_unpruned(raw_path: &str, ctx: &Context, windows: bool, out: &mut Unpruned) {
+    let tail_start = [("{root}", 6usize), ("{git_root}", 10usize)]
+        .into_iter()
+        .filter_map(|(tok, len)| raw_path.rfind(tok).map(|idx| idx + len))
+        .max();
+    let Some(start) = tail_start else {
+        return;
+    };
+    let tail = expand(&raw_path[start..], ctx)
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    if tail.is_empty() {
+        return;
+    }
+    let segs: Vec<&str> = tail.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.contains(&"**") {
+        out.all = true;
+        return;
+    }
+    for (i, seg) in segs.iter().enumerate() {
+        if i + 1 == segs.len()
+            || SKIP_SCAN_DIRS
+                .iter()
+                .any(|skip| matches_segment(seg, skip, windows))
+        {
+            out.suffix_patterns
+                .push(format!("**/{}", segs[..=i].join("/")));
+        }
+    }
 }
 
 const SKIP_SCAN_DIRS: &[&str] = &[
@@ -345,7 +400,7 @@ fn scan_nested_model_filter(
     start: &Path,
     host: &Host,
     check_unmarked: bool,
-    has_user_glob: bool,
+    unpruned: &Unpruned,
 ) -> bool {
     let mut stack = vec![(start.to_path_buf(), 0usize, check_unmarked)];
     while let Some((dir, depth, check_unmarked)) = stack.pop() {
@@ -367,12 +422,11 @@ fn scan_nested_model_filter(
                     marks_root |= kind.is_file() || (kind.is_symlink() && entry.path().is_file());
                 }
                 ".git" => marks_root |= !kind.is_symlink() || entry.path().exists(),
-                _ if !kind.is_symlink()
-                    && kind.is_dir()
-                    && (!SKIP_SCAN_DIRS.contains(&name_str)
-                        || (check_unmarked && has_user_glob)) =>
-                {
-                    subdirs.push(entry.path());
+                _ if !kind.is_symlink() && kind.is_dir() => {
+                    let path = entry.path();
+                    if !SKIP_SCAN_DIRS.contains(&name_str) || unpruned.allows(&path, host.windows) {
+                        subdirs.push(path);
+                    }
                 }
                 _ => {}
             }
@@ -794,19 +848,62 @@ mod tests {
         let bin_dir = t.0.join("bin");
         fs::create_dir(&bin_dir).unwrap();
         let pattern = bin_dir.to_string_lossy().replace('\\', "/");
-        let restriction = format!("[[project]]\npath = {pattern:?}\nmodels = [\"gpt-5\"]\n");
-        let config = t.write("user.toml", &restriction);
+        let mixed = format!("{}\\bin", t.0.to_string_lossy().replace('\\', "/"));
+
+        for pat in [&pattern, &mixed] {
+            let restriction = format!("[[project]]\npath = {pat:?}\nmodels = [\"gpt-5\"]\n");
+            let config = t.write("user.toml", &restriction);
+            let h = host(&[(CONFIG_VAR, &config.to_string_lossy())], cfg!(windows));
+
+            assert!(has_model_filter_in_tree(&t.0, &h), "pattern {pat}");
+
+            // A later section overriding the same directory back to `"*"` disables detection.
+            fs::write(
+                &config,
+                format!("{restriction}[[project]]\npath = {pattern:?}\nmodels = [\"*\"]\n"),
+            )
+            .unwrap();
+            assert!(!has_model_filter_in_tree(&t.0, &h), "override {pat}");
+        }
+    }
+
+    #[test]
+    fn git_workspace_detects_nested_project_under_explicit_pruned_prefix() {
+        let t = Scratch::new();
+        fs::create_dir(t.0.join(".git")).unwrap();
+        let tool_dir = t.0.join("bin").join("tool");
+        fs::create_dir_all(&tool_dir).unwrap();
+
+        let root_slash = t.0.to_string_lossy().replace('\\', "/");
+        let bin_slash = format!("{root_slash}/bin");
+        let bin_mixed = format!("{root_slash}\\bin");
+        let tool_slash = format!("{root_slash}/bin/tool");
+        let glob_pattern = format!("{root_slash}/*/tool");
+
+        // Without a nested root marker, `bin/tool` resolves against the unrestricted Git root.
+        let config = t.write(
+            "user.toml",
+            &format!("[[project]]\npath = {bin_slash:?}\nmodels = [\"gemini-*\"]\n"),
+        );
         let h = host(&[(CONFIG_VAR, &config.to_string_lossy())], cfg!(windows));
-
-        assert!(has_model_filter_in_tree(&t.0, &h));
-
-        // A later section overriding the same directory back to `"*"` disables detection.
-        fs::write(
-            &config,
-            format!("{restriction}[[project]]\npath = {pattern:?}\nmodels = [\"*\"]\n"),
-        )
-        .unwrap();
         assert!(!has_model_filter_in_tree(&t.0, &h));
+
+        // Once `bin/tool/.hookah.toml` marks a nested root, literal, mixed-separator, glob, and
+        // `{git_root}` rules pointing into `bin` are all detected.
+        t.write("bin/tool/.hookah.toml", "");
+        for pat in [&bin_slash, &bin_mixed, &glob_pattern, "{git_root}/bin"] {
+            let restriction = format!("[[project]]\npath = {pat:?}\nmodels = [\"gemini-*\"]\n");
+            fs::write(&config, &restriction).unwrap();
+            assert!(has_model_filter_in_tree(&t.0, &h), "pattern {pat}");
+
+            // A later `models = ["*"]` override for the nested project clears detection.
+            fs::write(
+                &config,
+                format!("{restriction}[[project]]\npath = {tool_slash:?}\nmodels = [\"*\"]\n"),
+            )
+            .unwrap();
+            assert!(!has_model_filter_in_tree(&t.0, &h), "override {pat}");
+        }
     }
 
     #[test]

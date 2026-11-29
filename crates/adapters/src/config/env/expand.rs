@@ -67,6 +67,12 @@ fn substitute<'a>(tail: &'a str, ctx: &Context) -> Option<(String, &'a str)> {
     Some(((ctx.var)(name).unwrap_or_default(), after))
 }
 
+fn normalize(s: &str, windows: bool) -> String {
+    let s = s.replace('\\', "/");
+    let s = s.trim_end_matches('/').to_string();
+    if windows { s.to_lowercase() } else { s }
+}
+
 /// Whether the project at `path` is selected by `pattern`.
 ///
 /// A pattern without `*` or `?` is a prefix: it selects the directory and everything below it. A
@@ -74,12 +80,7 @@ fn substitute<'a>(tail: &'a str, ctx: &Context) -> Option<(String, &'a str)> {
 /// one path segment and `**` spans any number of segments. Separators are normalized, so `\` and
 /// `/` are the same; `windows` also ignores case.
 pub fn matches(pattern: &str, path: &str, windows: bool) -> bool {
-    let norm = |s: &str| {
-        let s = s.replace('\\', "/");
-        let s = s.trim_end_matches('/').to_string();
-        if windows { s.to_lowercase() } else { s }
-    };
-    let (pattern, path) = (norm(pattern), norm(path));
+    let (pattern, path) = (normalize(pattern, windows), normalize(path, windows));
     let is_glob = pattern.contains(['*', '?']);
     let pat: Vec<&str> = pattern.split('/').collect();
     let mut current: Vec<&str> = path.split('/').collect();
@@ -96,6 +97,44 @@ pub fn matches(pattern: &str, path: &str, windows: bool) -> bool {
             return false;
         }
         current.pop();
+    }
+}
+
+/// Whether `pattern` can match `dir` itself or some descendant path below `dir`.
+///
+/// Uses the same separator normalization, case sensitivity, and glob semantics as [`matches`].
+pub fn may_match_tree(pattern: &str, dir: &str, windows: bool) -> bool {
+    if matches(pattern, dir, windows) {
+        return true;
+    }
+    let (pattern, dir) = (normalize(pattern, windows), normalize(dir, windows));
+    let pat: Vec<&str> = pattern.split('/').collect();
+    let dir_segs: Vec<&str> = dir.split('/').collect();
+    if pattern.contains(['*', '?']) {
+        segments_prefix(&pat, &dir_segs)
+    } else {
+        pat.len() > dir_segs.len() && pat[..dir_segs.len()] == dir_segs[..]
+    }
+}
+
+/// Whether a single path-segment pattern (with optional `*` / `?`) matches `segment`.
+pub fn matches_segment(pattern: &str, segment: &str, windows: bool) -> bool {
+    if windows {
+        wildcard(&pattern.to_lowercase(), &segment.to_lowercase())
+    } else {
+        wildcard(pattern, segment)
+    }
+}
+
+/// Whether `pat` can match some path that starts with `dir`.
+fn segments_prefix(pat: &[&str], dir: &[&str]) -> bool {
+    let Some((d, d_tail)) = dir.split_first() else {
+        return true;
+    };
+    match pat.split_first() {
+        None => false,
+        Some((&"**", _)) => true,
+        Some((first, rest)) => wildcard(first, d) && segments_prefix(rest, d_tail),
     }
 }
 
@@ -233,5 +272,24 @@ mod tests {
         assert!(matches("c:/work/corp", "C:\\Work\\Corp\\app", true));
         assert!(!matches("c:/work/corp", "C:\\Work\\Corp\\app", false));
         assert!(!matches("C:/Work/corp", "D:/Work/corp", true));
+    }
+
+    #[test]
+    fn may_match_tree_normalizes_separators_and_checks_descendants() {
+        assert!(may_match_tree("/w/bin", "/w/bin", false));
+        assert!(may_match_tree("/w\\bin", "/w/bin", false));
+        assert!(may_match_tree("/w\\bin/", "/w/bin", false));
+        assert!(may_match_tree("/w/bin", "/w/bin/tool", false));
+        assert!(may_match_tree("/w\\bin\\tool", "/w/bin", false));
+        assert!(!may_match_tree("/w/bin", "/w/binary", false));
+        assert!(!may_match_tree("/w/bin", "/w/node_modules", false));
+
+        assert!(may_match_tree("/w/*/tool", "/w/bin", false));
+        assert!(may_match_tree("/w/b*/tool", "/w/bin", false));
+        assert!(!may_match_tree("/w/c*/tool", "/w/bin", false));
+        assert!(may_match_tree("/w/**/tool", "/w/bin", false));
+        assert!(!may_match_tree("/other/**/tool", "/w/bin", false));
+        assert!(may_match_tree("C:\\Work\\Bin\\Tool", "c:/work/bin", true));
+        assert!(!may_match_tree("C:\\Work\\Bin\\Tool", "c:/work/bin", false));
     }
 }
