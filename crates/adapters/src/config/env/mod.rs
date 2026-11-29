@@ -360,9 +360,12 @@ const SKIP_SCAN_DIRS: &[&str] = &[
     ".gradle",
     ".mvn",
     "out",
-    "bin",
     "obj",
 ];
+
+fn has_root_marker(dir: &Path) -> bool {
+    dir.join(PROJECT_FILE).is_file() || dir.join(LOCAL_FILE).is_file() || dir.join(".git").exists()
+}
 
 fn scan_nested_model_filter(
     start: &Path,
@@ -398,7 +401,7 @@ fn scan_nested_model_filter(
                     let path = entry.path();
                     if !SKIP_SCAN_DIRS.contains(&name_str) {
                         normal_subdirs.push(path);
-                    } else if unpruned.allows(&path, host.windows) {
+                    } else if unpruned.allows(&path, host.windows) || has_root_marker(&path) {
                         skipped_subdirs.push(path);
                     }
                 }
@@ -824,10 +827,10 @@ mod tests {
     #[test]
     fn explicit_user_project_rule_under_pruned_dir_name_is_detected() {
         let t = Scratch::new();
-        let bin_dir = t.0.join("bin");
-        fs::create_dir(&bin_dir).unwrap();
-        let pattern = bin_dir.to_string_lossy().replace('\\', "/");
-        let mixed = format!("{}\\bin", t.0.to_string_lossy().replace('\\', "/"));
+        let out_dir = t.0.join("out");
+        fs::create_dir(&out_dir).unwrap();
+        let pattern = out_dir.to_string_lossy().replace('\\', "/");
+        let mixed = format!("{}\\out", t.0.to_string_lossy().replace('\\', "/"));
 
         for pat in [&pattern, &mixed] {
             let restriction = format!("[[project]]\npath = {pat:?}\nmodels = [\"gpt-5\"]\n");
@@ -850,27 +853,27 @@ mod tests {
     fn git_workspace_detects_nested_project_under_explicit_pruned_prefix() {
         let t = Scratch::new();
         fs::create_dir(t.0.join(".git")).unwrap();
-        let tool_dir = t.0.join("bin").join("tool");
+        let tool_dir = t.0.join("out").join("tool");
         fs::create_dir_all(&tool_dir).unwrap();
 
         let root_slash = t.0.to_string_lossy().replace('\\', "/");
-        let bin_slash = format!("{root_slash}/bin");
-        let bin_mixed = format!("{root_slash}\\bin");
-        let tool_slash = format!("{root_slash}/bin/tool");
+        let out_slash = format!("{root_slash}/out");
+        let out_mixed = format!("{root_slash}\\out");
+        let tool_slash = format!("{root_slash}/out/tool");
         let glob_pattern = format!("{root_slash}/*/tool");
 
-        // Without a nested root marker, `bin/tool` resolves against the unrestricted Git root.
+        // Without a nested root marker, `out/tool` resolves against the unrestricted Git root.
         let config = t.write(
             "user.toml",
-            &format!("[[project]]\npath = {bin_slash:?}\nmodels = [\"gemini-*\"]\n"),
+            &format!("[[project]]\npath = {out_slash:?}\nmodels = [\"gemini-*\"]\n"),
         );
         let h = host(&[(CONFIG_VAR, &config.to_string_lossy())], cfg!(windows));
         assert!(!has_model_filter_in_tree(&t.0, &h));
 
-        // Once `bin/tool/.hookah.toml` marks a nested root, literal, mixed-separator, glob, and
-        // `{git_root}` rules pointing into `bin` are all detected.
-        t.write("bin/tool/.hookah.toml", "");
-        for pat in [&bin_slash, &bin_mixed, &glob_pattern, "{git_root}/bin"] {
+        // Once `out/tool/.hookah.toml` marks a nested root, literal, mixed-separator, glob, and
+        // `{git_root}` rules pointing into `out` are all detected.
+        t.write("out/tool/.hookah.toml", "");
+        for pat in [&out_slash, &out_mixed, &glob_pattern, "{git_root}/out"] {
             let restriction = format!("[[project]]\npath = {pat:?}\nmodels = [\"gemini-*\"]\n");
             fs::write(&config, &restriction).unwrap();
             assert!(has_model_filter_in_tree(&t.0, &h), "pattern {pat}");
@@ -884,8 +887,8 @@ mod tests {
             assert!(!has_model_filter_in_tree(&t.0, &h), "override {pat}");
         }
 
-        // A `{git_root}/tool` rule also reaches a nested Git checkout rooted inside `bin/`.
-        fs::create_dir(t.0.join("bin").join(".git")).unwrap();
+        // A `{git_root}/tool` rule also reaches a nested Git checkout rooted inside `out/`.
+        fs::create_dir(t.0.join("out").join(".git")).unwrap();
         let nested_rule = "[[project]]\npath = \"{git_root}/tool\"\nmodels = [\"gemini-*\"]\n";
         fs::write(&config, nested_rule).unwrap();
         assert!(has_model_filter_in_tree(&t.0, &h));
@@ -895,6 +898,40 @@ mod tests {
         )
         .unwrap();
         assert!(!has_model_filter_in_tree(&t.0, &h));
+    }
+
+    #[test]
+    fn nested_git_checkouts_and_bin_projects_detect_direct_and_inherited_filters() {
+        // Direct filter under `bin/tool/.hookah.toml` without `bin/.git` or user config.
+        let bin_only = Scratch::new();
+        bin_only.write("bin/tool/.hookah.toml", "models = [\"gemini-*\"]\n");
+        assert!(has_model_filter_in_tree(&bin_only.0, &host(&[], false)));
+
+        // Direct and inherited filters under nested Git checkouts named `bin` or a skipped name
+        // like `build`.
+        for nested in ["bin", "build"] {
+            let direct = Scratch::new();
+            fs::create_dir_all(direct.0.join(nested).join(".git")).unwrap();
+            direct.write(
+                &format!("{nested}/tool/.hookah.toml"),
+                "models = [\"gemini-*\"]\n",
+            );
+            assert!(
+                has_model_filter_in_tree(&direct.0, &host(&[], false)),
+                "direct {nested}"
+            );
+
+            let inherited = Scratch::new();
+            inherited.write(PROJECT_FILE, "models = [\"*\"]\n");
+            fs::create_dir_all(inherited.0.join(nested).join(".git")).unwrap();
+            inherited.write(&format!("{nested}/tool/.hookah.toml"), "");
+            let cfg = inherited.write("user.toml", "models = [\"gemini-*\"]\n");
+            let h = host(&[(CONFIG_VAR, &cfg.to_string_lossy())], false);
+            assert!(
+                has_model_filter_in_tree(&inherited.0, &h),
+                "inherited {nested}"
+            );
+        }
     }
 
     #[test]
