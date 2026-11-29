@@ -272,6 +272,7 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
     let mut unpruned = Unpruned::default();
     let home = host.home();
     if let Some(parsed) = user_parsed {
+        let user_text = resolved.user_config.as_deref().map(text);
         let (root_text, git_text) = (text(&resolved.root), text(&resolved.git_root));
         let ctx = Context {
             home: home.as_deref(),
@@ -298,9 +299,15 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
             }
             any_section_restricted = true;
             if section.path.contains("{root}") || section.path.contains("{git_root}") {
-                // Expand against each directory's effective `(root, git_root)` during the walk so
-                // dynamic rules unprune only matching subtrees rather than every skipped directory.
+                // Dynamic `{root}` / `{git_root}` rules are expanded against each directory's
+                // effective roots during the walk, and when exploring inside an otherwise skipped
+                // directory only matches whose effective source is one of these rules count.
                 unpruned.dynamic_patterns.push(section.path.clone());
+                if let Some(user_text) = &user_text {
+                    unpruned
+                        .dynamic_sources
+                        .push(format!("{user_text} [[project]] path = {:?}", section.path));
+                }
                 continue;
             }
             let expanded = expand(&section.path, &ctx);
@@ -335,6 +342,7 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
 struct Unpruned {
     static_patterns: Vec<String>,
     dynamic_patterns: Vec<String>,
+    dynamic_sources: Vec<String>,
 }
 
 impl Unpruned {
@@ -371,6 +379,10 @@ impl Unpruned {
             .iter()
             .any(|raw| may_match_tree(&expand(raw, &ctx), &sub_text, host.windows))
     }
+
+    fn matches_dynamic_source(&self, source: Option<&str>) -> bool {
+        source.is_some_and(|s| self.dynamic_sources.iter().any(|ds| ds == s))
+    }
 }
 
 struct ScanContext<'a> {
@@ -405,12 +417,30 @@ fn has_root_marker(dir: &Path) -> bool {
     dir.join(PROJECT_FILE).is_file() || dir.join(LOCAL_FILE).is_file() || dir.join(".git").exists()
 }
 
-fn is_skipped_dir(name: &str, windows: bool) -> bool {
-    if windows {
-        SKIP_SCAN_DIRS.iter().any(|s| s.eq_ignore_ascii_case(name))
-    } else {
-        SKIP_SCAN_DIRS.contains(&name)
+fn same_path_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!(
+            (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)),
+            (Ok(ma), Ok(mb)) if ma.dev() == mb.dev() && ma.ino() == mb.ino()
+        )
     }
+    #[cfg(not(unix))]
+    {
+        let _ = a;
+        std::fs::symlink_metadata(b).is_ok()
+    }
+}
+
+fn is_skipped_dir(parent: &Path, entry_path: &Path, name: &str, windows: bool) -> bool {
+    if SKIP_SCAN_DIRS.contains(&name) {
+        return true;
+    }
+    let Some(canonical) = SKIP_SCAN_DIRS.iter().find(|s| s.eq_ignore_ascii_case(name)) else {
+        return false;
+    };
+    windows || same_path_entry(entry_path, &parent.join(canonical))
 }
 
 fn scan_nested_model_filter(
@@ -426,8 +456,10 @@ fn scan_nested_model_filter(
         check_unmarked,
         initial_root.to_path_buf(),
         initial_git_root.to_path_buf(),
+        false,
     )];
-    while let Some((dir, depth, check_unmarked, cur_root, cur_git_root)) = stack.pop() {
+    while let Some((dir, depth, check_unmarked, cur_root, cur_git_root, dynamic_only)) = stack.pop()
+    {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -449,71 +481,85 @@ fn scan_nested_model_filter(
                 marks_config |= kind.is_file() || (kind.is_symlink() && entry.path().is_file());
                 continue;
             }
+            let entry_path = entry.path();
             if name_str.eq_ignore_ascii_case(PROJECT_FILE) {
-                if dir.join(PROJECT_FILE).is_file() {
+                let canonical = dir.join(PROJECT_FILE);
+                if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
                     marks_config = true;
                     continue;
                 }
             } else if name_str.eq_ignore_ascii_case(LOCAL_FILE) {
-                if dir.join(LOCAL_FILE).is_file() {
+                let canonical = dir.join(LOCAL_FILE);
+                if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
                     marks_config = true;
                     continue;
                 }
             } else if name_str == ".git" {
-                marks_git |= !kind.is_symlink() || entry.path().exists();
+                marks_git |= !kind.is_symlink() || entry_path.exists();
                 continue;
-            } else if name_str.eq_ignore_ascii_case(".git") && dir.join(".git").exists() {
-                marks_git = true;
-                continue;
+            } else if name_str.eq_ignore_ascii_case(".git") {
+                let canonical = dir.join(".git");
+                if same_path_entry(&entry_path, &canonical)
+                    && (!kind.is_symlink() || canonical.exists())
+                {
+                    marks_git = true;
+                    continue;
+                }
             }
             if !kind.is_symlink() && kind.is_dir() {
-                child_dirs.push((entry.path(), Some(name_str.to_owned())));
+                child_dirs.push((entry_path, Some(name_str.to_owned())));
             }
         }
         let marks_root = marks_config || marks_git;
-        if depth > 0
-            && (marks_root || check_unmarked)
-            && !resolve(&dir, scan.host).models.filter.is_all()
-        {
-            return true;
+        if depth > 0 && (marks_root || check_unmarked) {
+            let env = resolve(&dir, scan.host);
+            if !env.models.filter.is_all()
+                && (!dynamic_only
+                    || scan
+                        .unpruned
+                        .matches_dynamic_source(env.models.source.as_deref()))
+            {
+                return true;
+            }
         }
         let next_git_root = if marks_git { dir.clone() } else { cur_git_root };
-        let next_root = if marks_root { dir } else { cur_root };
+        let next_root = if marks_root { dir.clone() } else { cur_root };
         let child_check = check_unmarked && !marks_root;
         let mut normal_subdirs = Vec::new();
         let mut skipped_subdirs = Vec::new();
+        let mut dynamic_subdirs = Vec::new();
         for (path, name_opt) in child_dirs {
             let skipped = name_opt
                 .as_deref()
-                .is_some_and(|n| is_skipped_dir(n, scan.host.windows));
+                .is_some_and(|n| is_skipped_dir(&dir, &path, n, scan.host.windows));
             if !skipped {
-                normal_subdirs.push(path);
-            } else if scan
-                .unpruned
-                .allows(&path, &next_root, &next_git_root, scan.home, scan.host)
-                || has_root_marker(&path)
+                normal_subdirs.push((path, dynamic_only));
+            } else if !dynamic_only
+                && (scan
+                    .unpruned
+                    .allows(&path, &next_root, &next_git_root, scan.home, scan.host)
+                    || has_root_marker(&path))
             {
-                skipped_subdirs.push(path);
+                skipped_subdirs.push((path, false));
+            } else if !scan.unpruned.dynamic_sources.is_empty() {
+                dynamic_subdirs.push((path, true));
             }
         }
-        // Visit normal directories before unpruned skipped directories so common project roots are
-        // found before walking dependency or build directories.
-        for sub in skipped_subdirs.into_iter().rev() {
+        // Visit normal directories first, then explicitly unpruned skipped directories, and only
+        // fall back to probing skipped subtrees for dynamic `{root}` / `{git_root}` rules last.
+        for (sub, sub_dynamic_only) in dynamic_subdirs
+            .into_iter()
+            .rev()
+            .chain(skipped_subdirs.into_iter().rev())
+            .chain(normal_subdirs.into_iter().rev())
+        {
             stack.push((
                 sub,
                 depth + 1,
                 child_check,
                 next_root.clone(),
                 next_git_root.clone(),
-            ));
-        }
-        for sub in normal_subdirs.into_iter().rev() {
-            stack.push((
-                sub,
-                depth + 1,
-                child_check,
-                next_root.clone(),
-                next_git_root.clone(),
+                sub_dynamic_only,
             ));
         }
     }
@@ -1028,43 +1074,72 @@ mod tests {
     }
 
     #[test]
-    fn uppercase_marker_matches_filesystem_case_sensitivity() {
+    fn uppercase_marker_and_skipped_dir_match_filesystem_case_sensitivity() {
         let t = Scratch::new();
         fs::create_dir_all(t.0.join("build/.git")).unwrap();
         t.write("build/tool/.HOOKAH.TOML", "models = [\"gemini-*\"]\n");
         let h = host(&[], cfg!(windows));
         let resolved_restricted = !resolve(&t.0.join("build/tool"), &h).models.filter.is_all();
         assert_eq!(has_model_filter_in_tree(&t.0, &h), resolved_restricted);
+
+        let mixed_dep = Scratch::new();
+        mixed_dep.write("Node_Modules/dep/.hookah.toml", "models = [\"gemini-*\"]\n");
+        let aliased_to_lower = same_path_entry(
+            &mixed_dep.0.join("Node_Modules"),
+            &mixed_dep.0.join("node_modules"),
+        );
+        assert_eq!(
+            has_model_filter_in_tree(&mixed_dep.0, &h),
+            !aliased_to_lower
+        );
     }
 
     #[test]
-    fn dynamic_git_root_rule_preserves_pruning_for_unrelated_dependencies() {
+    fn dynamic_git_root_rule_finds_deep_checkouts_without_unpruning_unrelated_dependencies() {
         let t = Scratch::new();
         fs::create_dir(t.0.join(".git")).unwrap();
+        fs::create_dir_all(t.0.join("node_modules/dep/.git")).unwrap();
         t.write("node_modules/dep/.hookah.toml", "models = [\"gemini-*\"]\n");
-        let cfg = t.write(
-            "user.toml",
-            "[[project]]\npath = \"{git_root}/tools\"\nmodels = [\"gemini-*\"]\n",
-        );
+        let tools_rule = "[[project]]\npath = \"{git_root}/tools\"\nmodels = [\"gemini-*\"]\n";
+        let cfg = t.write("user.toml", tools_rule);
         let h = host(&[(CONFIG_VAR, &cfg.to_string_lossy())], cfg!(windows));
         assert!(!has_model_filter_in_tree(&t.0, &h));
 
-        // A dynamic rule targeting a skipped directory under a nested Git checkout still finds it
-        // without unpruning unrelated `node_modules`.
-        fs::create_dir_all(t.0.join("build/.git")).unwrap();
-        t.write(
-            "build/node_modules/dep/.hookah.toml",
-            "models = [\"gemini-*\"]\n",
-        );
+        // A nested checkout deeper inside a skipped directory (`build/sdk/.git`) IS found when
+        // `{git_root}/tools` actually matches `build/sdk/tools`, while a later `"*"` override
+        // clears it.
+        fs::create_dir_all(t.0.join("build/sdk/.git")).unwrap();
+        t.write("build/sdk/tools/.hookah.toml", "");
+        assert!(has_model_filter_in_tree(&t.0, &h));
+        let sdk_tools =
+            t.0.join("build/sdk/tools")
+                .to_string_lossy()
+                .replace('\\', "/");
         fs::write(
             &cfg,
-            "[[project]]\npath = \"{git_root}/out\"\nmodels = [\"gemini-*\"]\n",
+            format!("{tools_rule}[[project]]\npath = {sdk_tools:?}\nmodels = [\"*\"]\n"),
         )
         .unwrap();
         assert!(!has_model_filter_in_tree(&t.0, &h));
 
-        t.write("build/out/tool/.hookah.toml", "");
-        assert!(has_model_filter_in_tree(&t.0, &h));
+        // A dynamic rule targeting a skipped directory under a nested Git checkout still finds it
+        // without unpruning unrelated `node_modules`.
+        let t2 = Scratch::new();
+        fs::create_dir(t2.0.join(".git")).unwrap();
+        fs::create_dir_all(t2.0.join("build/.git")).unwrap();
+        t2.write(
+            "build/node_modules/dep/.hookah.toml",
+            "models = [\"gemini-*\"]\n",
+        );
+        let cfg2 = t2.write(
+            "user.toml",
+            "[[project]]\npath = \"{git_root}/out\"\nmodels = [\"gemini-*\"]\n",
+        );
+        let h2 = host(&[(CONFIG_VAR, &cfg2.to_string_lossy())], cfg!(windows));
+        assert!(!has_model_filter_in_tree(&t2.0, &h2));
+
+        t2.write("build/out/tool/.hookah.toml", "");
+        assert!(has_model_filter_in_tree(&t2.0, &h2));
     }
 
     #[test]
