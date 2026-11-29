@@ -1708,7 +1708,11 @@ fn antigravity_diagnostic_uses_pending_child_feedback_without_consuming_it() {
     };
     let empty = diagnose();
     assert!(empty.contains("event: before-model\n"), "{empty}");
-    assert!(empty.contains("decision: skip (hooks disabled"), "{empty}");
+    assert!(
+        empty.contains("decision: skip (no pending feedback)\n"),
+        "{empty}"
+    );
+    assert!(!empty.contains("scope: "), "{empty}");
     assert!(
         !f.cache().exists(),
         "diagnostic must not create cache directories"
@@ -1745,6 +1749,33 @@ fn antigravity_diagnostic_uses_pending_child_feedback_without_consuming_it() {
         message.contains("child/src/lib.rs") && message.contains("Re-read"),
         "{message}"
     );
+
+    // Malformed feedback JSON reports `feedback unavailable` without falling back to workspace roots.
+    let feedback_file = fs::read_dir(f.cache())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .flat_map(|dir| fs::read_dir(dir.path()).unwrap().flatten())
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("antigravity-")
+                && path.extension().is_some_and(|ext| ext == "json")
+        })
+        .unwrap();
+    fs::write(&feedback_file, "{not valid json").unwrap();
+    let broken = diagnose();
+    assert!(
+        broken.contains("warning: hookah: antigravity could not relay feedback:"),
+        "{broken}"
+    );
+    assert!(
+        broken.contains("decision: skip (feedback unavailable)\n"),
+        "{broken}"
+    );
+    assert!(!broken.contains("scope: "), "{broken}");
 }
 
 #[test]

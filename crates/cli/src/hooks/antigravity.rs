@@ -1,6 +1,5 @@
 //! Wire Antigravity's hook events and its per-conversation feedback to the use cases.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use hookah_adapters::store::hook_feedback::HookFeedback;
@@ -11,17 +10,25 @@ use hookah_harness::protocol::{Invocation, Response, blocking_report, merge_outc
 use crate::hooks::model::{self, ModelGate};
 use crate::{run_invocation, warning};
 
-pub(crate) fn before_model_scopes(roots: Vec<PathBuf>, session: &str) -> Vec<PathBuf> {
-    if let Some(root) = roots.first() {
-        match HookFeedback::peek_antigravity_scopes(root, session) {
-            Ok(scopes) if !scopes.is_empty() => return scopes,
-            Ok(_) => {}
-            Err(error) => {
-                let _ = std::io::stderr().write_all(feedback_warning(error).as_bytes());
-            }
-        }
+/// Outcome of peeking pending Antigravity edit feedback for `hookah config --hook antigravity`.
+pub(crate) enum BeforeModelScopes {
+    /// Queued feedback items exist; evaluate each distinct originating scope.
+    Pending(Vec<PathBuf>),
+    /// No pending feedback items exist, so the live hook evaluates zero scopes and returns `{}`.
+    Empty,
+    /// The feedback queue could not be read; the live hook warns and delivers nothing.
+    Unavailable(String),
+}
+
+pub(crate) fn before_model_scopes(roots: &[PathBuf], session: &str) -> BeforeModelScopes {
+    let Some(root) = roots.first() else {
+        return BeforeModelScopes::Empty;
+    };
+    match HookFeedback::peek_antigravity_scopes(root, session) {
+        Ok(scopes) if !scopes.is_empty() => BeforeModelScopes::Pending(scopes),
+        Ok(_) => BeforeModelScopes::Empty,
+        Err(error) => BeforeModelScopes::Unavailable(feedback_warning(error).trim_end().to_owned()),
     }
-    roots
 }
 
 pub(crate) fn run(stdin: &str, limit: usize) -> Response {

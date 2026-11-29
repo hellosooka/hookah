@@ -245,6 +245,12 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
     let harness_name = harness
         .to_possible_value()
         .map_or_else(|| "hook".to_owned(), |v| v.get_name().to_owned());
+    enum DiagnosticScopes {
+        Evaluate(Vec<PathBuf>),
+        NoPendingFeedback,
+        FeedbackUnavailable(String),
+    }
+
     let parsed = match harness {
         HarnessKind::Antigravity => match antigravity::parse(&stdin) {
             Ok(payload) => {
@@ -252,24 +258,55 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
                     antigravity::Event::Start => {
                         let adapters = wiring::build();
                         let ports = adapters.ports();
-                        ("start", discover_start_scopes(&ports, &payload.roots))
+                        (
+                            "start",
+                            DiagnosticScopes::Evaluate(discover_start_scopes(
+                                &ports,
+                                &payload.roots,
+                            )),
+                        )
                     }
-                    antigravity::Event::Edit(req) => {
-                        ("edit", vec![hooks::model::edit_dir(&req).to_path_buf()])
-                    }
+                    antigravity::Event::Edit(req) => (
+                        "edit",
+                        DiagnosticScopes::Evaluate(vec![
+                            hooks::model::edit_dir(&req).to_path_buf(),
+                        ]),
+                    ),
                     antigravity::Event::BeforeModel => (
                         "before-model",
-                        hooks::antigravity::before_model_scopes(payload.roots, &payload.session),
+                        match hooks::antigravity::before_model_scopes(
+                            &payload.roots,
+                            &payload.session,
+                        ) {
+                            hooks::antigravity::BeforeModelScopes::Pending(scopes) => {
+                                DiagnosticScopes::Evaluate(scopes)
+                            }
+                            hooks::antigravity::BeforeModelScopes::Empty => {
+                                DiagnosticScopes::NoPendingFeedback
+                            }
+                            hooks::antigravity::BeforeModelScopes::Unavailable(msg) => {
+                                DiagnosticScopes::FeedbackUnavailable(msg)
+                            }
+                        },
                     ),
                     antigravity::Event::Stop { eligible: true } => {
                         let adapters = wiring::build();
                         let ports = adapters.ports();
-                        ("stop", discover_stop_scopes(&ports, &payload.roots))
+                        (
+                            "stop",
+                            DiagnosticScopes::Evaluate(discover_stop_scopes(
+                                &ports,
+                                &payload.roots,
+                            )),
+                        )
                     }
-                    antigravity::Event::Stop { eligible: false } => {
-                        ("stop (ineligible)", payload.roots)
+                    antigravity::Event::Stop { eligible: false } => (
+                        "stop (ineligible)",
+                        DiagnosticScopes::Evaluate(payload.roots),
+                    ),
+                    antigravity::Event::Ignore => {
+                        ("ignore", DiagnosticScopes::Evaluate(payload.roots))
                     }
-                    antigravity::Event::Ignore => ("ignore", payload.roots),
                 };
                 Ok((event, payload.model, scopes))
             }
@@ -329,20 +366,17 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
                         ("ignore", parsed.model.cwd.clone().into_iter().collect())
                     }
                 };
-                (event, parsed.model, scopes)
+                (event, parsed.model, DiagnosticScopes::Evaluate(scopes))
             })
         }
     };
-    let (event, hint, mut scopes) = match parsed {
+    let (event, hint, scopes) = match parsed {
         Ok(parts) => parts,
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "hookah: config: {e}");
             return 1;
         }
     };
-    if scopes.is_empty() {
-        scopes.push(fallback_dir.to_path_buf());
-    }
     let resolved =
         hooks::model::resolve_model_with_source(&harness_name, &hint).map(|(id, source)| {
             let label = match source {
@@ -354,20 +388,45 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
             };
             (id, label)
         });
-    let host = Host::from_process();
-    let evaluated: Vec<(&Path, _)> = scopes
-        .iter()
-        .map(|scope| (scope.as_path(), resolve_env(scope, &host)))
-        .collect();
     let model_ref = resolved
         .as_ref()
         .map(|(id, source)| (id.as_str(), source.as_str()));
-    print_out(&render::hook_model_check(
-        &harness_name,
-        event,
-        model_ref,
-        &evaluated,
-    ));
+    match scopes {
+        DiagnosticScopes::NoPendingFeedback => {
+            print_out(&render::hook_model_check_note(
+                &harness_name,
+                event,
+                model_ref,
+                "no pending feedback",
+                None,
+            ));
+        }
+        DiagnosticScopes::FeedbackUnavailable(msg) => {
+            print_out(&render::hook_model_check_note(
+                &harness_name,
+                event,
+                model_ref,
+                "feedback unavailable",
+                Some(&msg),
+            ));
+        }
+        DiagnosticScopes::Evaluate(mut scopes) => {
+            if scopes.is_empty() {
+                scopes.push(fallback_dir.to_path_buf());
+            }
+            let host = Host::from_process();
+            let evaluated: Vec<(&Path, _)> = scopes
+                .iter()
+                .map(|scope| (scope.as_path(), resolve_env(scope, &host)))
+                .collect();
+            print_out(&render::hook_model_check(
+                &harness_name,
+                event,
+                model_ref,
+                &evaluated,
+            ));
+        }
+    }
     0
 }
 

@@ -185,6 +185,27 @@ pub fn hook_model_check(
     out
 }
 
+/// Renders `hookah config --hook <harness>` when the live hook evaluates zero scopes (for example
+/// an Antigravity `PreInvocation` with no pending feedback or an unreadable feedback file).
+pub fn hook_model_check_note(
+    harness: &str,
+    event: &str,
+    model: Option<(&str, &str)>,
+    reason: &str,
+    warning: Option<&str>,
+) -> String {
+    let mut out = format!("harness: {harness}\nevent: {event}\n");
+    match model {
+        Some((id, source)) => out.push_str(&format!("model: {id} ({source})\n")),
+        None => out.push_str("model: <none>\n"),
+    }
+    if let Some(warning) = warning {
+        out.push_str(&format!("warning: {warning}\n"));
+    }
+    out.push_str(&format!("decision: skip ({reason})\n"));
+    out
+}
+
 fn format_models_line(found: &ProjectEnv) -> String {
     let models = format_patterns(&found.models.filter);
     match found.models.source.as_deref() {
