@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::cache_dir::{fnv1a, project_cache_dir};
+use super::cache_dir::{fnv1a, project_cache_dir, project_cache_path};
 
 /// Pending edit feedback and the last prompt for which the stop hook requested continuation.
 pub struct HookFeedback {
@@ -46,10 +46,33 @@ impl HookFeedback {
     /// Locate the private feedback file for a workspace and conversation.
     pub fn antigravity(root: &Path, conversation: &str) -> io::Result<Self> {
         let directory = project_cache_dir(root).map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(Self::in_cache(&directory, conversation))
+    }
+
+    /// Read pending scopes in queue order without creating cache files or consuming feedback.
+    /// Legacy messages use the primary workspace root.
+    pub fn peek_antigravity_scopes(root: &Path, conversation: &str) -> io::Result<Vec<PathBuf>> {
+        let directory = project_cache_path(root).map_err(|e| io::Error::other(e.to_string()))?;
+        Self::in_cache(&directory, conversation).pending_scopes(root)
+    }
+
+    fn in_cache(directory: &Path, conversation: &str) -> Self {
         let key = fnv1a(conversation.as_bytes());
-        Ok(Self {
+        Self {
             path: directory.join(format!("antigravity-{key:016x}.json")),
-        })
+        }
+    }
+
+    fn pending_scopes(&self, primary_root: &Path) -> io::Result<Vec<PathBuf>> {
+        // Writers publish complete snapshots by rename, so readers need no lock.
+        let mut scopes = Vec::new();
+        for entry in self.read_state()?.pending {
+            let scope = entry.scope().unwrap_or(primary_root).to_path_buf();
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        Ok(scopes)
     }
 
     /// Queue actionable feedback once per batch, even when several edits happen concurrently.
@@ -122,6 +145,14 @@ impl HookFeedback {
         })
     }
 
+    fn read_state(&self) -> io::Result<State> {
+        match fs::read(&self.path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(State::default()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn update<T>(&self, change: impl FnOnce(&mut State) -> T) -> io::Result<T> {
         let lock = OpenOptions::new()
             .create(true)
@@ -130,11 +161,7 @@ impl HookFeedback {
             .write(true)
             .open(self.path.with_extension("lock"))?;
         lock.lock()?;
-        let mut state: State = match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => State::default(),
-            Err(error) => return Err(error),
-        };
+        let mut state = self.read_state()?;
         let before = serde_json::to_vec(&state)?;
         let result = change(&mut state);
         let after = serde_json::to_vec(&state)?;
@@ -203,6 +230,42 @@ mod tests {
         messages.sort_unstable();
         assert_eq!(messages, ["a", "b"]);
         assert!(feedback.take().unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peek_lists_child_and_legacy_root_scopes_without_consuming_or_locking() {
+        let dir = std::env::temp_dir().join(format!("hookah-peek-feedback-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("workspace");
+        let child = root.join("child");
+        let feedback = HookFeedback::in_cache(&dir, "conversation");
+        assert!(feedback.pending_scopes(&root).unwrap().is_empty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        feedback
+            .push_scoped("child edit".into(), child.clone())
+            .unwrap();
+        feedback.push("legacy edit".into()).unwrap();
+        feedback
+            .push_scoped("another child edit".into(), child.clone())
+            .unwrap();
+        let lock = feedback.path.with_extension("lock");
+        fs::remove_file(&lock).unwrap();
+        let before = fs::read(&feedback.path).unwrap();
+
+        assert_eq!(
+            feedback.pending_scopes(&root).unwrap(),
+            [child.clone(), root.clone()]
+        );
+        assert!(!lock.exists());
+        assert_eq!(fs::read(&feedback.path).unwrap(), before);
+
+        let delivered = feedback
+            .take_where(|scope| scope.unwrap_or(&root) == child)
+            .unwrap();
+        assert_eq!(delivered, ["child edit", "another child edit"]);
+        assert_eq!(feedback.take().unwrap(), ["legacy edit"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

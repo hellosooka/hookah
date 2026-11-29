@@ -181,9 +181,9 @@ pub(crate) fn record_session_model(
     }
 }
 
-/// Persists Antigravity's reported `modelName` for the conversation when any mounted workspace
-/// (including nested projects at any depth) currently has a model filter configured, or when
-/// updating an existing session record (unless `HOOKAH_MODELS="*"` disables filtering globally),
+/// Persists Antigravity's reported `modelName` for the conversation when a model restriction is
+/// found in a mounted workspace or its nested projects, or when updating an existing session
+/// record (unless `HOOKAH_MODELS="*"` disables filtering globally),
 /// so `PostToolUse` events that omit `modelName` still resolve the active model.
 pub(crate) fn record_antigravity_model(
     roots: &[PathBuf],

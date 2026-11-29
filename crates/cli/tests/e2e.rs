@@ -79,6 +79,19 @@ impl Fixture {
         self.root.with_file_name(name)
     }
 
+    fn has_session_model_file(&self) -> bool {
+        fs::read_dir(self.cache())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("session-model-")
+            })
+    }
+
     /// Runs `hookah` in the crate root; a baseline job runs to completion before it returns.
     fn hookah(&self, args: &[&str], stdin: &str) -> Output {
         self.hookah_with(args, stdin, &[])
@@ -1292,20 +1305,8 @@ fn unfiltered_session_start_writes_no_session_model_cache() {
     .to_string();
     assert_eq!(f.hookah(&["hook", "claude"], &sw).status.code(), Some(0));
 
-    let has_session_model_file = || {
-        fs::read_dir(f.cache())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("session-model-")
-            })
-    };
     assert!(
-        !has_session_model_file(),
+        !f.has_session_model_file(),
         "unfiltered sessions must not create session-model cache files"
     );
 
@@ -1324,7 +1325,7 @@ fn unfiltered_session_start_writes_no_session_model_cache() {
     );
     assert_eq!(with_unrelated.status.code(), Some(0));
     assert!(
-        !has_session_model_file(),
+        !f.has_session_model_file(),
         "unrelated user config [[project]] must not create session cache files"
     );
 
@@ -1334,7 +1335,7 @@ fn unfiltered_session_start_writes_no_session_model_cache() {
     let sw_override = f.hookah_with(&["hook", "claude"], &sw, &[("HOOKAH_MODELS", "*")]);
     assert_eq!(sw_override.status.code(), Some(0));
     assert!(
-        !has_session_model_file(),
+        !f.has_session_model_file(),
         "HOOKAH_MODELS=* must not create session cache files"
     );
 }
@@ -1456,9 +1457,49 @@ fn claude_switch_survives_cwd_change_and_subagent_uses_child_transcript() {
 }
 
 #[test]
+fn deep_unfiltered_workspace_writes_no_session_model_cache() {
+    let f = Fixture::new("deep-unfiltered", CLEAN_LIB);
+    fs::create_dir_all(f.path(&"d/".repeat(16))).unwrap();
+    let mut antigravity = serde_json::json!({
+        "conversationId": "agy-deep-unfiltered",
+        "workspacePaths": [f.root],
+        "modelName": "gemini-4-neon-low",
+        "invocationNum": 1
+    });
+    let before = f.hookah(&["hook", "antigravity"], &antigravity.to_string());
+    assert!(before.status.success(), "{}", stderr(&before));
+    assert!(!f.has_session_model_file(), "Antigravity PreInvocation");
+
+    antigravity.as_object_mut().unwrap().remove("invocationNum");
+    let start = f.hookah(&["hook", "antigravity"], &antigravity.to_string());
+    assert!(start.status.success(), "{}", stderr(&start));
+    assert!(!f.has_session_model_file(), "Antigravity SessionStart");
+
+    let start = serde_json::json!({
+        "session_id": "claude-deep-unfiltered",
+        "cwd": f.root,
+        "hook_event_name": "SessionStart",
+        "model": "claude-sonnet-4-6"
+    });
+    let started = f.hookah(&["hook", "claude"], &start.to_string());
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(!f.has_session_model_file(), "Claude SessionStart");
+
+    let switch = serde_json::json!({
+        "session_id": "claude-deep-unfiltered",
+        "cwd": f.root,
+        "hook_event_name": "PostModelSwitch",
+        "to_model": "claude-opus-4-6"
+    });
+    let switched = f.hookah(&["hook", "claude"], &switch.to_string());
+    assert!(switched.status.success(), "{}", stderr(&switched));
+    assert!(!f.has_session_model_file(), "Claude PostModelSwitch");
+}
+
+#[test]
 fn antigravity_caches_model_for_deeply_nested_filtered_project() {
     let f = Fixture::new("agy-deep-filter", CLEAN_LIB);
-    // Nest 16 levels deep so both StartSession (depth 3) and the config scan depth cap are tested.
+    // The nested config is beyond StartSession's project discovery depth.
     let deep_rel = "d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d";
     fs::create_dir_all(f.path(&format!("{deep_rel}/src"))).unwrap();
     f.write(
@@ -1638,6 +1679,71 @@ fn config_verifies_model_patterns_and_hook_payloads() {
     assert!(
         claude_out.contains("decision: skip (does not match configured models:"),
         "{claude_out}"
+    );
+}
+
+#[test]
+fn antigravity_diagnostic_uses_pending_child_feedback_without_consuming_it() {
+    let f = Fixture::new("agy-child-feedback", CLEAN_LIB);
+    f.write(".hookah.toml", "models = []\n");
+    fs::create_dir_all(f.path("child/src")).unwrap();
+    f.write(
+        "child/Cargo.toml",
+        "[package]\nname = \"child\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    f.write("child/.hookah.toml", "models = [\"gemini-4-*\"]\n");
+    f.write("child/src/lib.rs", "pub fn answer()->i32{43}\n");
+
+    let before = serde_json::json!({
+        "conversationId": "child-feedback",
+        "workspacePaths": [f.root],
+        "invocationNum": 1,
+        "modelName": "gemini-4-neon-low"
+    })
+    .to_string();
+    let diagnose = || {
+        let out = f.hookah(&["config", "--hook", "antigravity"], &before);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let empty = diagnose();
+    assert!(empty.contains("event: before-model\n"), "{empty}");
+    assert!(empty.contains("decision: skip (hooks disabled"), "{empty}");
+    assert!(
+        !f.cache().exists(),
+        "diagnostic must not create cache directories"
+    );
+
+    let edit = serde_json::json!({
+        "conversationId": "child-feedback",
+        "workspacePaths": [f.root],
+        "stepIdx": 1,
+        "modelName": "gemini-4-neon-low",
+        "toolCall": {"name": "edit_file", "args": {"Path": "child/src/lib.rs"}}
+    });
+    let edited = f.hookah(&["hook", "antigravity"], &edit.to_string());
+    assert!(edited.status.success(), "{}", stderr(&edited));
+
+    let queued = diagnose();
+    assert!(
+        queued.contains("/child/src\nmodels: gemini-4-*"),
+        "{queued}"
+    );
+    assert!(
+        queued.contains(r#"decision: allow (matches pattern "gemini-4-*")"#),
+        "{queued}"
+    );
+    assert_eq!(queued.matches("scope: ").count(), 1, "{queued}");
+
+    let delivered = f.hookah(&["hook", "antigravity"], &before);
+    assert!(delivered.status.success(), "{}", stderr(&delivered));
+    let response: serde_json::Value = serde_json::from_str(&stdout(&delivered)).unwrap();
+    let message = response["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        message.contains("child/src/lib.rs") && message.contains("Re-read"),
+        "{message}"
     );
 }
 

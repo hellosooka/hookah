@@ -27,7 +27,7 @@ use hookah_domain::model::ModelFilter;
 
 pub use runner::ProjectEnvRunner;
 
-use expand::{Context, expand, matches, matches_subtree};
+use expand::{Context, expand, matches};
 
 /// Project config file shared with the team.
 pub const PROJECT_FILE: &str = ".hookah.toml";
@@ -245,9 +245,8 @@ pub fn models_env_allows_all(host: &Host) -> bool {
 /// resolves to something other than [`ModelFilter::All`]).
 ///
 /// When `HOOKAH_MODELS` is set in the environment it overrides every config file, so
-/// `HOOKAH_MODELS="*"` immediately returns `false` without walking the tree. When the directory
-/// walk reaches its depth or entry cap without finishing, it fails safe and returns `true` so a
-/// deeply nested filtered project is never silently missed.
+/// `HOOKAH_MODELS="*"` immediately returns `false` without walking the tree. The directory walk
+/// searches up to its depth and directory limits for an effective restriction.
 pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
     if let Some(raw) = (host.var)(MODELS_VAR) {
         let parts: Vec<String> = raw
@@ -261,42 +260,35 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
         }
     }
     let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if !resolve(&dir, host).models.filter.is_all() {
+    let resolved = resolve(&dir, host);
+    if !resolved.models.filter.is_all() {
         return true;
     }
-    if let Some(user) = host.user_config()
-        && let Ok(text_of) = std::fs::read_to_string(&user)
-        && let Ok(parsed) = file::parse(&text_of)
-    {
-        let (root, git_root) = roots(&dir);
-        let home = host.home();
-        let (dir_text, root_text, git_text) = (text(&dir), text(&root), text(&git_root));
-        let ctx = Context {
-            home: home.as_deref(),
-            root: &root_text,
-            git_root: &git_text,
-            var: &*host.var,
-        };
-        if parsed.project.into_iter().any(|section| {
-            let restricted = section
-                .models
-                .is_some_and(|list| !ModelFilter::from_patterns(list).is_all());
-            if !restricted {
-                return false;
-            }
-            let pattern = expand(&section.path, &ctx);
-            matches_subtree(&pattern, &dir_text, host.windows)
-        }) {
-            return true;
-        }
-    }
-    scan_nested_model_filter(&dir, host, 0, &mut 0)
+    // Without an enclosing config or Git root, unmarked directories can match user project rules
+    // under their own paths. Once a root is established, only a new root can change the filter.
+    let check_unmarked = resolved.root == dir
+        && resolved
+            .user_config
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|content| file::parse(&content).ok())
+            .is_some_and(|parsed| {
+                parsed
+                    .models
+                    .into_iter()
+                    .chain(
+                        parsed
+                            .project
+                            .into_iter()
+                            .filter_map(|section| section.models),
+                    )
+                    .any(|list| !ModelFilter::from_patterns(list).is_all())
+            });
+    scan_nested_model_filter(&dir, host, 0, &mut 0, check_unmarked)
 }
 
-const MAX_CONFIG_SCAN_DEPTH: usize = 16;
+const MAX_CONFIG_SCAN_DEPTH: usize = 64;
 const MAX_CONFIG_SCAN_DIRS: usize = 2_048;
 const SKIP_SCAN_DIRS: &[&str] = &[
-    ".git",
     ".hg",
     ".svn",
     "node_modules",
@@ -319,15 +311,22 @@ const SKIP_SCAN_DIRS: &[&str] = &[
     "obj",
 ];
 
-fn scan_nested_model_filter(dir: &Path, host: &Host, depth: usize, visited: &mut usize) -> bool {
-    if depth >= MAX_CONFIG_SCAN_DEPTH || *visited >= MAX_CONFIG_SCAN_DIRS {
-        // Incomplete scan: fail safe rather than falsely claiming no nested filter exists.
-        return true;
+fn scan_nested_model_filter(
+    dir: &Path,
+    host: &Host,
+    depth: usize,
+    visited: &mut usize,
+    check_unmarked: bool,
+) -> bool {
+    if depth > MAX_CONFIG_SCAN_DEPTH || *visited >= MAX_CONFIG_SCAN_DIRS {
+        return false;
     }
+    *visited += 1;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
     let mut subdirs = Vec::new();
+    let mut marks_root = false;
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else {
             continue;
@@ -336,24 +335,31 @@ fn scan_nested_model_filter(dir: &Path, host: &Host, depth: usize, visited: &mut
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if depth > 0 && (name_str == PROJECT_FILE || name_str == LOCAL_FILE || name_str == ".git") {
-            // A nested config file or nested git checkout (including symlinked markers) changes
-            // config-root inheritance, so evaluate its effective filter.
-            if !resolve(dir, host).models.filter.is_all() {
-                return true;
+        match name_str {
+            PROJECT_FILE | LOCAL_FILE => {
+                marks_root |= kind.is_file() || (kind.is_symlink() && entry.path().is_file());
             }
-            continue;
-        }
-        if !kind.is_symlink() && kind.is_dir() && !SKIP_SCAN_DIRS.contains(&name_str) {
-            subdirs.push(entry.path());
+            ".git" => marks_root |= !kind.is_symlink() || entry.path().exists(),
+            _ if !kind.is_symlink() && kind.is_dir() && !SKIP_SCAN_DIRS.contains(&name_str) => {
+                subdirs.push(entry.path());
+            }
+            _ => {}
         }
     }
+    if depth > 0 && (marks_root || check_unmarked) && !resolve(dir, host).models.filter.is_all() {
+        return true;
+    }
     for sub in subdirs {
-        *visited += 1;
-        if *visited > MAX_CONFIG_SCAN_DIRS {
-            return true;
+        if *visited >= MAX_CONFIG_SCAN_DIRS {
+            break;
         }
-        if scan_nested_model_filter(&sub, host, depth + 1, visited) {
+        if scan_nested_model_filter(
+            &sub,
+            host,
+            depth + 1,
+            visited,
+            check_unmarked && !marks_root,
+        ) {
             return true;
         }
     }
@@ -731,13 +737,54 @@ mod tests {
     }
 
     #[test]
+    fn a_deep_unfiltered_tree_has_no_model_filter() {
+        let t = Scratch::new();
+        let deep = t.0.join("d/".repeat(MAX_CONFIG_SCAN_DEPTH + 1));
+        fs::create_dir_all(deep).unwrap();
+        let h = host(&[], false);
+
+        assert!(!has_model_filter_in_tree(&t.0, &h));
+    }
+
+    #[test]
+    fn an_exhausted_directory_budget_has_no_model_filter() {
+        let t = Scratch::new();
+        fs::create_dir_all(t.0.join("child")).unwrap();
+        let h = host(&[], false);
+        let mut visited = MAX_CONFIG_SCAN_DIRS - 1;
+
+        assert!(!scan_nested_model_filter(&t.0, &h, 0, &mut visited, false));
+        assert_eq!(visited, MAX_CONFIG_SCAN_DIRS);
+    }
+
+    #[test]
+    fn tree_detection_requires_an_effective_user_project_restriction() {
+        let t = Scratch::new();
+        let child = t.0.join("child");
+        let pattern = child.to_string_lossy().replace('\\', "/");
+        let restriction = format!("[[project]]\npath = {pattern:?}\nmodels = []\n");
+        let config = t.write("user.toml", &restriction);
+        let h = host(&[(CONFIG_VAR, &config.to_string_lossy())], cfg!(windows));
+
+        assert!(!has_model_filter_in_tree(&t.0, &h));
+        fs::create_dir(&child).unwrap();
+        assert!(has_model_filter_in_tree(&t.0, &h));
+        fs::write(
+            &config,
+            format!("{restriction}[[project]]\npath = {pattern:?}\nmodels = [\"*\"]\n"),
+        )
+        .unwrap();
+        assert!(!has_model_filter_in_tree(&t.0, &h));
+    }
+
+    #[test]
     fn tree_filter_detection_handles_nested_git_roots_and_git_root_placeholders() {
         let t = Scratch::new();
         fs::create_dir_all(t.0.join(".git")).unwrap();
         fs::create_dir_all(t.0.join("frontend")).unwrap();
         fs::create_dir_all(t.0.join("backend")).unwrap();
 
-        // A [[project]] with `{git_root}/backend` does NOT match sibling `frontend`.
+        // A [[project]] with `{git_root}/backend` applies once backend has its own config root.
         let cfg_placeholder = t.write(
             "user-placeholder.toml",
             "[[project]]\npath = \"{git_root}/backend\"\nmodels = [\"claude-sonnet-*\"]\n",
@@ -747,7 +794,10 @@ mod tests {
             false,
         );
         assert!(!has_model_filter_in_tree(&t.0.join("frontend"), &h));
+        assert!(!has_model_filter_in_tree(&t.0.join("backend"), &h));
+        let backend_config = t.write("backend/.hookah.toml", "");
         assert!(has_model_filter_in_tree(&t.0.join("backend"), &h));
+        fs::remove_file(backend_config).unwrap();
 
         // Unrestricted root (`models = ["*"]`) with a nested git checkout 4 levels down that
         // inherits the user's top-level `models` filter MUST be detected.

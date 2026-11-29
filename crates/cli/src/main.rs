@@ -257,7 +257,10 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
                     antigravity::Event::Edit(req) => {
                         ("edit", vec![hooks::model::edit_dir(&req).to_path_buf()])
                     }
-                    antigravity::Event::BeforeModel => ("before-model", payload.roots),
+                    antigravity::Event::BeforeModel => (
+                        "before-model",
+                        hooks::antigravity::before_model_scopes(payload.roots, &payload.session),
+                    ),
                     antigravity::Event::Stop { eligible: true } => {
                         let adapters = wiring::build();
                         let ports = adapters.ports();

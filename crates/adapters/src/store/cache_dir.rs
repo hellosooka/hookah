@@ -168,10 +168,12 @@ pub fn sessions_cache_dir() -> Result<PathBuf, PortError> {
 
 /// The cache directory of the project at `project_root`; created when missing.
 pub fn project_cache_dir(project_root: &Path) -> Result<PathBuf, PortError> {
-    let base = cache_base(|key| std::env::var_os(key), Platform::current()).ok_or_else(|| {
-        PortError::new("no cache directory: no home or local application data directory is set")
-    })?;
-    project_dir_in(&base, project_root)
+    private_dir(&project_cache_path(project_root)?)
+}
+
+/// The project cache path without creating it.
+pub(super) fn project_cache_path(project_root: &Path) -> Result<PathBuf, PortError> {
+    Ok(project_path_in(&sessions_cache_path()?, project_root))
 }
 
 /// The directory under which `hookah` keeps its caches, from the environment accessor `env`.
@@ -196,10 +198,10 @@ fn cache_base(env: impl Fn(&str) -> Option<OsString>, os: Platform) -> Option<Pa
     })
 }
 
-/// `<base>/<hash of root>`, created private to the user.
-fn project_dir_in(base: &Path, project_root: &Path) -> Result<PathBuf, PortError> {
+/// `<base>/<hash of root>`.
+fn project_path_in(base: &Path, project_root: &Path) -> PathBuf {
     let root = dunce::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    private_dir(&base.join(root_hash(&root)))
+    base.join(root_hash(&root))
 }
 
 /// Creates `dir` (and its parents), private to the user.
@@ -388,16 +390,14 @@ mod tests {
 
         let base = std::env::temp_dir().join(format!("hookah-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let dir = project_dir_in(&base.join("hookah"), Path::new("/some/project")).unwrap();
+        let path = project_path_in(&base.join("hookah"), Path::new("/some/project"));
+        let dir = private_dir(&path).unwrap();
         assert_eq!(dir.parent().unwrap(), base.join("hookah"));
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&base.join("hookah")), 0o700);
         // Calling again is fine and returns the same directory.
-        assert_eq!(
-            project_dir_in(&base.join("hookah"), Path::new("/some/project")).unwrap(),
-            dir
-        );
+        assert_eq!(private_dir(&path).unwrap(), dir);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -405,7 +405,7 @@ mod tests {
     fn an_uncreatable_directory_is_an_error() {
         let file = std::env::temp_dir().join(format!("hookah-cache-file-{}", std::process::id()));
         fs::write(&file, "x").unwrap();
-        assert!(project_dir_in(&file, Path::new("/p")).is_err());
+        assert!(private_dir(&project_path_in(&file, Path::new("/p"))).is_err());
         let _ = fs::remove_file(&file);
     }
 

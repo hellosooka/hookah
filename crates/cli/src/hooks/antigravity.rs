@@ -1,5 +1,8 @@
 //! Wire Antigravity's hook events and its per-conversation feedback to the use cases.
 
+use std::io::Write;
+use std::path::PathBuf;
+
 use hookah_adapters::store::hook_feedback::HookFeedback;
 use hookah_application::{StartRequest, StopRequest};
 use hookah_harness::antigravity::{self, Event};
@@ -7,6 +10,19 @@ use hookah_harness::protocol::{Invocation, Response, blocking_report, merge_outc
 
 use crate::hooks::model::{self, ModelGate};
 use crate::{run_invocation, warning};
+
+pub(crate) fn before_model_scopes(roots: Vec<PathBuf>, session: &str) -> Vec<PathBuf> {
+    if let Some(root) = roots.first() {
+        match HookFeedback::peek_antigravity_scopes(root, session) {
+            Ok(scopes) if !scopes.is_empty() => return scopes,
+            Ok(_) => {}
+            Err(error) => {
+                let _ = std::io::stderr().write_all(feedback_warning(error).as_bytes());
+            }
+        }
+    }
+    roots
+}
 
 pub(crate) fn run(stdin: &str, limit: usize) -> Response {
     let payload = match antigravity::parse(stdin) {
