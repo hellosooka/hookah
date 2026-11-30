@@ -2044,3 +2044,109 @@ fn cursor_caches_session_model_when_only_secondary_workspace_is_filtered() {
         "expected Cursor secondary workspace edit to resolve cached model, got:\n{formatted}"
     );
 }
+
+#[test]
+fn cursor_and_antigravity_refresh_cached_model_on_excluded_mid_session_edit() {
+    // Cursor: sessionStart on allowed Gemini -> edit reporting excluded Claude (skipped, updates
+    // cache) -> model-less edit must stay skipped instead of reusing stale Gemini.
+    let c = Fixture::new("cursor-mid-switch", CLEAN_LIB);
+    c.write(".hookah.toml", "models = [\"gemini-*\"]\n");
+
+    let c_start = serde_json::json!({
+        "conversation_id": "cursor-switch",
+        "hook_event_name": "sessionStart",
+        "workspace_roots": [c.root],
+        "model": "gemini-4-neon-low"
+    });
+    assert!(
+        c.hookah(&["hook", "cursor"], &c_start.to_string())
+            .status
+            .success()
+    );
+
+    c.write("src/lib.rs", "pub fn answer()->i32{47}\n");
+    let c_claude_edit = serde_json::json!({
+        "conversation_id": "cursor-switch",
+        "hook_event_name": "afterFileEdit",
+        "workspace_roots": [c.root],
+        "model": "claude-opus-4-6",
+        "file_path": c.path("src/lib.rs"),
+        "edits": []
+    });
+    assert!(
+        c.hookah(&["hook", "cursor"], &c_claude_edit.to_string())
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(c.path("src/lib.rs")).unwrap(),
+        "pub fn answer()->i32{47}\n"
+    );
+
+    let c_modelless_edit = serde_json::json!({
+        "conversation_id": "cursor-switch",
+        "hook_event_name": "afterFileEdit",
+        "workspace_roots": [c.root],
+        "file_path": c.path("src/lib.rs"),
+        "edits": []
+    });
+    assert!(
+        c.hookah(&["hook", "cursor"], &c_modelless_edit.to_string())
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(c.path("src/lib.rs")).unwrap(),
+        "pub fn answer()->i32{47}\n",
+        "model-less edit must not reuse stale pre-switch Gemini model"
+    );
+
+    // Antigravity: same mid-session switch carried on PostToolUse refreshes the cache too.
+    let a = Fixture::new("agy-mid-switch", CLEAN_LIB);
+    a.write(".hookah.toml", "models = [\"gemini-*\"]\n");
+    let a_start = serde_json::json!({
+        "conversationId": "agy-switch",
+        "workspacePaths": [a.root],
+        "modelName": "gemini-4-neon-low"
+    });
+    assert!(
+        a.hookah(&["hook", "antigravity"], &a_start.to_string())
+            .status
+            .success()
+    );
+
+    a.write("src/lib.rs", "pub fn answer()->i32{48}\n");
+    let a_claude_edit = serde_json::json!({
+        "conversationId": "agy-switch",
+        "workspacePaths": [a.root],
+        "stepIdx": 1,
+        "modelName": "claude-opus-4-6",
+        "toolCall": {"name": "edit_file", "args": {"Path": "src/lib.rs"}}
+    });
+    assert!(
+        a.hookah(&["hook", "antigravity"], &a_claude_edit.to_string())
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(a.path("src/lib.rs")).unwrap(),
+        "pub fn answer()->i32{48}\n"
+    );
+
+    let a_modelless_edit = serde_json::json!({
+        "conversationId": "agy-switch",
+        "workspacePaths": [a.root],
+        "stepIdx": 2,
+        "toolCall": {"name": "edit_file", "args": {"Path": "src/lib.rs"}}
+    });
+    assert!(
+        a.hookah(&["hook", "antigravity"], &a_modelless_edit.to_string())
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(a.path("src/lib.rs")).unwrap(),
+        "pub fn answer()->i32{48}\n",
+        "Antigravity model-less edit must not reuse stale Gemini model"
+    );
+}

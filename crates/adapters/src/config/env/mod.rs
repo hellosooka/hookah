@@ -22,12 +22,13 @@ mod runner;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use hookah_domain::model::ModelFilter;
 
 pub use runner::ProjectEnvRunner;
 
-use expand::{Context, expand, matches, may_match_tree};
+use expand::{CompiledPattern, Context, expand, matches, may_match_tree, normalize_cow};
 
 /// Project config file shared with the team.
 pub const PROJECT_FILE: &str = ".hookah.toml";
@@ -271,6 +272,12 @@ pub fn has_global_model_filter(host: &Host) -> bool {
 /// When `HOOKAH_MODELS` is set in the environment it overrides every config file, so
 /// `HOOKAH_MODELS="*"` immediately returns `false` without walking the tree.
 pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
+    has_model_filter_in_tree_until(dir, host, None)
+}
+
+/// Like [`has_model_filter_in_tree`], but stops the directory walk once `deadline` passes (if set)
+/// and returns `false` rather than blocking past a hook's feedback-delivery budget.
+pub fn has_model_filter_in_tree_until(dir: &Path, host: &Host, deadline: Option<Instant>) -> bool {
     if let Some(raw) = (host.var)(MODELS_VAR) {
         let parts: Vec<String> = raw
             .split(',')
@@ -337,7 +344,9 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
             let already_overridden_at_root =
                 !any_dynamic && matches(&expanded, &root_text, host.windows);
             if !already_overridden_at_root {
-                unpruned.static_patterns.push(expanded);
+                unpruned
+                    .static_patterns
+                    .push(CompiledPattern::new(&expanded, host.windows));
             }
         }
         // Without an enclosing config or Git root, unmarked directories can match user project
@@ -347,12 +356,19 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
         check_unmarked =
             resolved.root == dir && (!unpruned.static_patterns.is_empty() || unpruned.has_dynamic);
     }
-    scan_nested_model_filter(&dir, home.as_deref(), host, check_unmarked, &unpruned)
+    scan_nested_model_filter(
+        &dir,
+        home.as_deref(),
+        host,
+        check_unmarked,
+        &unpruned,
+        deadline,
+    )
 }
 
 #[derive(Default)]
 struct Unpruned {
-    static_patterns: Vec<String>,
+    static_patterns: Vec<CompiledPattern>,
     dynamic_patterns: Vec<String>,
     has_dynamic: bool,
     rule_sources: Vec<String>,
@@ -364,19 +380,21 @@ impl Unpruned {
             return false;
         }
         let sub_text = text(sub);
+        let norm = normalize_cow(&sub_text, windows);
+        let segs: Vec<&str> = norm.split('/').collect();
         self.static_patterns
             .iter()
-            .any(|p| may_match_tree(p, &sub_text, windows))
+            .any(|p| p.may_match_tree_segs(&segs))
     }
 
     fn matches_unmarked(&self, dir: &Path, home: Option<&str>, host: &Host) -> bool {
         let dir_text = text(dir);
-        if self
-            .static_patterns
-            .iter()
-            .any(|p| matches(p, &dir_text, host.windows))
-        {
-            return true;
+        if !self.static_patterns.is_empty() {
+            let norm = normalize_cow(&dir_text, host.windows);
+            let segs: Vec<&str> = norm.split('/').collect();
+            if self.static_patterns.iter().any(|p| p.matches_segs(&segs)) {
+                return true;
+            }
         }
         if self.dynamic_patterns.is_empty() {
             return false;
@@ -535,11 +553,20 @@ fn scan_nested_model_filter(
     host: &Host,
     check_unmarked: bool,
     unpruned: &Unpruned,
+    deadline: Option<Instant>,
 ) -> bool {
     let mut stack = vec![(start.to_path_buf(), 0usize, check_unmarked, false)];
     let mut deferred: Vec<(PathBuf, usize, bool, bool)> = Vec::new();
+    let mut visited = 0usize;
     while let Some((dir, depth, check_unmarked, rule_only)) = stack.pop().or_else(|| deferred.pop())
     {
+        if let Some(limit) = deadline
+            && visited & 0xff == 0
+            && Instant::now() >= limit
+        {
+            return false;
+        }
+        visited += 1;
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };

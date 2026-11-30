@@ -1,6 +1,7 @@
 //! Wire Antigravity's hook events and its per-conversation feedback to the use cases.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use hookah_adapters::store::hook_feedback::HookFeedback;
 use hookah_application::{StartRequest, StopRequest};
@@ -9,6 +10,10 @@ use hookah_harness::protocol::{Invocation, Response, blocking_report, merge_outc
 
 use crate::hooks::model::{self, ModelGate};
 use crate::{run_invocation, warning};
+
+/// Maximum time `PreInvocation` spends scanning a workspace for nested `models` filters before
+/// delivering pending edit feedback, keeping well inside Antigravity's 5 s hook timeout.
+const BEFORE_MODEL_SCAN_BUDGET: Duration = Duration::from_millis(2_000);
 
 /// Outcome of peeking pending Antigravity edit feedback for `hookah config --hook antigravity`.
 pub(crate) enum BeforeModelScopes {
@@ -57,6 +62,7 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
             response
         }
         Event::Edit(request) => {
+            model::refresh_antigravity_model(&payload.model);
             let scope = model::edit_dir(&request).to_path_buf();
             if !gate.allows(&scope) {
                 return antigravity::acknowledge();
@@ -72,8 +78,17 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
             response
         }
         Event::BeforeModel => {
-            model::record_antigravity_model(&payload.roots, &payload.model, &gate, true);
-            match feedback().and_then(|store| {
+            let has_pending = HookFeedback::peek_antigravity_scopes(root, &payload.session)
+                .is_ok_and(|scopes| !scopes.is_empty());
+            let scan_deadline = has_pending.then(|| Instant::now() + BEFORE_MODEL_SCAN_BUDGET);
+            model::record_antigravity_model_until(
+                &payload.roots,
+                &payload.model,
+                &gate,
+                true,
+                scan_deadline,
+            );
+            let response = match feedback().and_then(|store| {
                 store.take_where(|scope| gate.allows(scope.unwrap_or(root.as_path())))
             }) {
                 Ok(messages) if !messages.is_empty() => antigravity::inject(messages.join("\n")),
@@ -82,7 +97,9 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
                     stderr: feedback_warning(error),
                     ..antigravity::acknowledge()
                 },
-            }
+            };
+            model::record_antigravity_model_if_restricted(&payload.model, &gate, true);
+            response
         }
         Event::Stop { eligible: true } => {
             let outcomes = payload

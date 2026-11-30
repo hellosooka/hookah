@@ -14,9 +14,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use hookah_adapters::config::env::{
-    Host, has_global_model_filter, has_model_filter_in_tree, resolve,
+    Host, has_global_model_filter, has_model_filter_in_tree_until, resolve,
 };
 use hookah_adapters::store::session_model;
 use hookah_application::EditRequest;
@@ -75,7 +76,17 @@ impl<'a> ModelGate<'a> {
     /// True if `dir` itself or any nested project/user config below `dir` currently restricts
     /// models (independent of `StartSession`'s baseline discovery depth).
     pub(crate) fn workspace_has_filter(&self, dir: &Path) -> bool {
-        self.any_restricted.get() || has_model_filter_in_tree(dir, &self.host)
+        self.workspace_has_filter_until(dir, None)
+    }
+
+    /// Like [`Self::workspace_has_filter`], bounded by an optional wall-clock `deadline`.
+    pub(crate) fn workspace_has_filter_until(&self, dir: &Path, deadline: Option<Instant>) -> bool {
+        self.any_restricted.get() || has_model_filter_in_tree_until(dir, &self.host, deadline)
+    }
+
+    /// True if at least one `allows` check on this gate encountered a restricted model filter.
+    pub(crate) fn any_restricted(&self) -> bool {
+        self.any_restricted.get()
     }
 
     /// True when global configuration (`HOOKAH_MODELS` or user config) defines a model restriction.
@@ -140,8 +151,9 @@ impl<'a> ModelGate<'a> {
 }
 
 /// Persists the session's active model when a main-session `SessionStart` or `PostModelSwitch`
-/// event carries one and a model filter is currently active (or updates an existing cached session
-/// file so temporary `HOOKAH_MODELS="*"` overrides cannot leave a stale model behind).
+/// event carries one and a model filter is currently active, and refreshes any already-cached
+/// session record whenever any main-session event reports a direct model (including mid-session
+/// edits whose checks were skipped and temporary `HOOKAH_MODELS="*"` overrides).
 ///
 /// Creates no session cache file when `models` is unset (or overridden to `"*"`) across every
 /// mounted workspace root.
@@ -151,8 +163,7 @@ pub(crate) fn record_session_model(
     hint: &ModelHint,
     gate: &ModelGate<'_>,
 ) {
-    let is_start = matches!(invocation, Invocation::Start(_));
-    if hint.is_subagent || (!is_start && !hint.model_switch) {
+    if hint.is_subagent {
         return;
     }
     let Some(model) = hint.model.as_deref() else {
@@ -161,9 +172,12 @@ pub(crate) fn record_session_model(
     let Some(session) = hint.session.as_deref() else {
         return;
     };
+    let is_start = matches!(invocation, Invocation::Start(_));
     let should_update_existing = session_model::exists(harness, session);
     let should_record = if should_update_existing {
         true
+    } else if !is_start && !hint.model_switch {
+        false
     } else {
         let mut dirs = Vec::new();
         let mut push_dir = |dir: &Path| {
@@ -188,14 +202,60 @@ pub(crate) fn record_session_model(
         }
     };
     if should_record {
+        let from_switch = hint.model_switch || (!is_start && should_update_existing);
         session_model::record(
             harness,
             session,
             model,
-            hint.model_switch,
+            from_switch,
             hint.transcript.as_deref(),
         );
     }
+}
+
+/// Refreshes an already-cached Antigravity session model when an edit event carries a direct
+/// `modelName`, without scanning the workspace or creating a new cache file.
+pub(crate) fn refresh_antigravity_model(hint: &ModelHint) {
+    let Some(model) = hint.model.as_deref() else {
+        return;
+    };
+    let Some(session) = hint.session.as_deref() else {
+        return;
+    };
+    if session_model::exists("antigravity", session) {
+        session_model::record(
+            "antigravity",
+            session,
+            model,
+            true,
+            hint.transcript.as_deref(),
+        );
+    }
+}
+
+/// Records Antigravity's reported `modelName` immediately when `gate` already saw a restricted
+/// scope during this invocation, without scanning the workspace.
+pub(crate) fn record_antigravity_model_if_restricted(
+    hint: &ModelHint,
+    gate: &ModelGate<'_>,
+    is_update: bool,
+) {
+    if !gate.any_restricted() {
+        return;
+    }
+    let Some(model) = hint.model.as_deref() else {
+        return;
+    };
+    let Some(session) = hint.session.as_deref() else {
+        return;
+    };
+    session_model::record(
+        "antigravity",
+        session,
+        model,
+        is_update,
+        hint.transcript.as_deref(),
+    );
 }
 
 /// Persists Antigravity's reported `modelName` for the conversation when a model restriction is
@@ -207,6 +267,17 @@ pub(crate) fn record_antigravity_model(
     gate: &ModelGate<'_>,
     is_update: bool,
 ) {
+    record_antigravity_model_until(roots, hint, gate, is_update, None);
+}
+
+/// Like [`record_antigravity_model`], bounding workspace discovery by an optional `deadline`.
+pub(crate) fn record_antigravity_model_until(
+    roots: &[PathBuf],
+    hint: &ModelHint,
+    gate: &ModelGate<'_>,
+    is_update: bool,
+    deadline: Option<Instant>,
+) {
     if roots.is_empty() {
         return;
     }
@@ -217,7 +288,11 @@ pub(crate) fn record_antigravity_model(
         return;
     };
     let should_update_existing = session_model::exists("antigravity", session);
-    if should_update_existing || roots.iter().any(|root| gate.workspace_has_filter(root)) {
+    if should_update_existing
+        || roots
+            .iter()
+            .any(|root| gate.workspace_has_filter_until(root, deadline))
+    {
         session_model::record(
             "antigravity",
             session,

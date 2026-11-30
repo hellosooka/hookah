@@ -73,6 +73,81 @@ fn normalize(s: &str, windows: bool) -> String {
     if windows { s.to_lowercase() } else { s }
 }
 
+/// Normalizes `s` the same way as [`matches`], borrowing without allocating when `windows` is
+/// false and `s` contains no backslashes.
+pub fn normalize_cow(s: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    if !windows && !s.contains('\\') {
+        std::borrow::Cow::Borrowed(s.trim_end_matches('/'))
+    } else {
+        std::borrow::Cow::Owned(normalize(s, windows))
+    }
+}
+
+/// A pre-normalized `[[project]]` path pattern for repeated matching during workspace scans.
+pub struct CompiledPattern {
+    segs: Vec<String>,
+    is_glob: bool,
+    literal_tail: Option<String>,
+}
+
+impl CompiledPattern {
+    /// Pre-normalizes and splits `pattern` once.
+    pub fn new(pattern: &str, windows: bool) -> Self {
+        let norm = normalize(pattern, windows);
+        let is_glob = norm.contains(['*', '?']);
+        let segs: Vec<String> = norm.split('/').map(str::to_owned).collect();
+        let literal_tail = segs
+            .last()
+            .filter(|s| s.as_str() != "**" && !s.contains(['*', '?']))
+            .cloned();
+        Self {
+            segs,
+            is_glob,
+            literal_tail,
+        }
+    }
+
+    /// Whether this pattern matches the normalized, `/`-split path `path_segs`.
+    pub fn matches_segs(&self, path_segs: &[&str]) -> bool {
+        if !self.is_glob {
+            return path_segs.len() >= self.segs.len()
+                && self
+                    .segs
+                    .iter()
+                    .zip(path_segs)
+                    .all(|(p, s)| p.as_str() == *s);
+        }
+        for len in (1..=path_segs.len()).rev() {
+            if let Some(tail) = self.literal_tail.as_deref()
+                && path_segs[len - 1] != tail
+            {
+                continue;
+            }
+            if segments_owned(&self.segs, &path_segs[..len]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether this pattern can match `dir_segs` itself or some descendant below it.
+    pub fn may_match_tree_segs(&self, dir_segs: &[&str]) -> bool {
+        if self.matches_segs(dir_segs) {
+            return true;
+        }
+        if self.is_glob {
+            segments_prefix_owned(&self.segs, dir_segs)
+        } else {
+            self.segs.len() > dir_segs.len()
+                && self
+                    .segs
+                    .iter()
+                    .zip(dir_segs)
+                    .all(|(p, s)| p.as_str() == *s)
+        }
+    }
+}
+
 /// Whether the project at `path` is selected by `pattern`.
 ///
 /// A pattern without `*` or `?` is a prefix: it selects the directory and everything below it. A
@@ -129,6 +204,17 @@ fn segments_prefix(pat: &[&str], dir: &[&str]) -> bool {
     }
 }
 
+fn segments_prefix_owned(pat: &[String], dir: &[&str]) -> bool {
+    let Some((d, d_tail)) = dir.split_first() else {
+        return true;
+    };
+    match pat.split_first() {
+        None => false,
+        Some((first, _)) if first == "**" => true,
+        Some((first, rest)) => wildcard(first, d) && segments_prefix_owned(rest, d_tail),
+    }
+}
+
 fn segments(pat: &[&str], path: &[&str]) -> bool {
     match pat.split_first() {
         None => path.is_empty(),
@@ -139,8 +225,23 @@ fn segments(pat: &[&str], path: &[&str]) -> bool {
     }
 }
 
+fn segments_owned(pat: &[String], path: &[&str]) -> bool {
+    match pat.split_first() {
+        None => path.is_empty(),
+        Some((first, rest)) if first == "**" => {
+            (0..=path.len()).any(|skip| segments_owned(rest, &path[skip..]))
+        }
+        Some((first, rest)) => path
+            .split_first()
+            .is_some_and(|(p, tail)| wildcard(first, p) && segments_owned(rest, tail)),
+    }
+}
+
 /// `*` (any run) and `?` (any one character) inside a single segment.
 fn wildcard(pat: &str, text: &str) -> bool {
+    if !pat.contains(['*', '?']) {
+        return pat == text;
+    }
     let (pat, text): (Vec<char>, Vec<char>) = (pat.chars().collect(), text.chars().collect());
     chars(&pat, &text)
 }
@@ -282,5 +383,36 @@ mod tests {
         assert!(!may_match_tree("/other/**/tool", "/w/bin", false));
         assert!(may_match_tree("C:\\Work\\Bin\\Tool", "c:/work/bin", true));
         assert!(!may_match_tree("C:\\Work\\Bin\\Tool", "c:/work/bin", false));
+    }
+
+    #[test]
+    fn compiled_pattern_agrees_with_matches_and_may_match_tree() {
+        let cases = [
+            ("/w/bin", "/w/bin", false),
+            ("/w\\bin", "/w/bin/tool", false),
+            ("/w/bin", "/w/binary", false),
+            ("/w/**/service7", "/w/a/b/service7", false),
+            ("/w/**/service7", "/w/a/b/service7/sub", false),
+            ("/w/**/service7", "/w/a/b/other", false),
+            ("/w/*/tool", "/w/bin", false),
+            ("/w/c*/tool", "/w/bin", false),
+            ("C:\\Work\\**\\App", "c:/work/a/app", true),
+            ("C:\\Work\\**\\App", "c:/work/a/app", false),
+        ];
+        for (pat, path, windows) in cases {
+            let compiled = CompiledPattern::new(pat, windows);
+            let norm = normalize_cow(path, windows);
+            let segs: Vec<&str> = norm.split('/').collect();
+            assert_eq!(
+                compiled.matches_segs(&segs),
+                matches(pat, path, windows),
+                "matches {pat} vs {path}"
+            );
+            assert_eq!(
+                compiled.may_match_tree_segs(&segs),
+                may_match_tree(pat, path, windows),
+                "may_match_tree {pat} vs {path}"
+            );
+        }
     }
 }
