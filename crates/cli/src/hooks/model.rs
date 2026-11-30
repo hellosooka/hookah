@@ -159,18 +159,16 @@ pub(crate) fn record_session_model(
     let Some(session) = hint.session.as_deref() else {
         return;
     };
+    let should_update_existing =
+        hint.model_switch && !gate.env_allows_all() && session_model::exists(harness, session);
     let cwd = match invocation {
         Invocation::Start(req) => Some(req.cwd.as_path()),
         _ if hint.model_switch => hint.cwd.as_deref(),
         _ => None,
     };
-    let Some(cwd) = cwd else {
-        return;
-    };
-    let canonical = canonical_dir(cwd);
-    let should_update_existing =
-        hint.model_switch && !gate.env_allows_all() && session_model::exists(harness, session);
-    if gate.workspace_has_filter(&canonical) || should_update_existing {
+    if should_update_existing
+        || cwd.is_some_and(|dir| gate.workspace_has_filter(&canonical_dir(dir)))
+    {
         session_model::record(
             harness,
             session,
@@ -202,7 +200,7 @@ pub(crate) fn record_antigravity_model(
     };
     let should_update_existing =
         is_update && !gate.env_allows_all() && session_model::exists("antigravity", session);
-    if roots.iter().any(|root| gate.workspace_has_filter(root)) || should_update_existing {
+    if should_update_existing || roots.iter().any(|root| gate.workspace_has_filter(root)) {
         session_model::record(
             "antigravity",
             session,

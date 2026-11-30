@@ -1809,3 +1809,115 @@ fn antigravity_delivers_feedback_for_an_allowed_secondary_workspace() {
         .unwrap();
     assert!(message.contains("src/lib.rs") && message.contains("Re-read"));
 }
+
+#[test]
+fn antigravity_caches_model_for_nested_project_under_build_directory() {
+    let f = Fixture::new("agy-build-component", CLEAN_LIB);
+    fs::create_dir_all(f.path("build/component/src")).unwrap();
+    f.write(
+        "build/component/Cargo.toml",
+        "[package]\nname = \"component\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    f.write(
+        "build/component/.hookah.toml",
+        "models = [\"gemini-4-*\"]\n",
+    );
+    f.write("build/component/src/lib.rs", "pub fn answer()->i32{43}\n");
+
+    let pre = serde_json::json!({
+        "conversationId": "build-comp-allow",
+        "workspacePaths": [f.root],
+        "invocationNum": 1,
+        "modelName": "gemini-4-neon-low"
+    });
+    let pre_out = f.hookah(&["hook", "antigravity"], &pre.to_string());
+    assert!(pre_out.status.success(), "{}", stderr(&pre_out));
+
+    // Model-less PostToolUse inside `build/component` resolves the cached model and runs rustfmt.
+    let edit = serde_json::json!({
+        "conversationId": "build-comp-allow",
+        "workspacePaths": [f.root],
+        "stepIdx": 1,
+        "toolCall": {"name": "edit_file", "args": {"Path": "build/component/src/lib.rs"}}
+    });
+    let edit_out = f.hookah(&["hook", "antigravity"], &edit.to_string());
+    assert!(edit_out.status.success(), "{}", stderr(&edit_out));
+    let formatted = fs::read_to_string(f.path("build/component/src/lib.rs")).unwrap();
+    assert!(
+        formatted.contains("pub fn answer() -> i32"),
+        "expected rustfmt to run on build/component, got:\n{formatted}"
+    );
+
+    // An excluded model caches and skips the model-less edit.
+    f.write("build/component/src/lib.rs", "pub fn answer()->i32{44}\n");
+    let pre_excluded = serde_json::json!({
+        "conversationId": "build-comp-skip",
+        "workspacePaths": [f.root],
+        "invocationNum": 1,
+        "modelName": "claude-opus-4-6"
+    });
+    assert!(
+        f.hookah(&["hook", "antigravity"], &pre_excluded.to_string())
+            .status
+            .success()
+    );
+    let edit_excluded = serde_json::json!({
+        "conversationId": "build-comp-skip",
+        "workspacePaths": [f.root],
+        "stepIdx": 1,
+        "toolCall": {"name": "edit_file", "args": {"Path": "build/component/src/lib.rs"}}
+    });
+    assert!(
+        f.hookah(&["hook", "antigravity"], &edit_excluded.to_string())
+            .status
+            .success()
+    );
+    let untouched = fs::read_to_string(f.path("build/component/src/lib.rs")).unwrap();
+    assert_eq!(untouched, "pub fn answer()->i32{44}\n");
+}
+
+#[test]
+fn claude_post_model_switch_without_cwd_updates_cached_model() {
+    let f = Fixture::new("claude-switch-no-cwd", CLEAN_LIB);
+    f.write(".hookah.toml", "models = [\"claude-opus-*\"]\n");
+
+    let start = serde_json::json!({
+        "session_id": "switch-no-cwd",
+        "cwd": f.root,
+        "hook_event_name": "SessionStart",
+        "model": "claude-sonnet-4-6"
+    });
+    assert!(
+        f.hookah(&["hook", "claude"], &start.to_string())
+            .status
+            .success()
+    );
+
+    // PostModelSwitch omitting `cwd` still updates the existing cached session model.
+    let switch = serde_json::json!({
+        "session_id": "switch-no-cwd",
+        "hook_event_name": "PostModelSwitch",
+        "to_model": "claude-opus-4-6"
+    });
+    assert!(
+        f.hookah(&["hook", "claude"], &switch.to_string())
+            .status
+            .success()
+    );
+
+    f.write("src/lib.rs", "pub fn answer()->i32{43}\n");
+    let edit = serde_json::json!({
+        "session_id": "switch-no-cwd",
+        "cwd": f.root,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": f.path("src/lib.rs")}
+    });
+    let edit_out = f.hookah(&["hook", "claude"], &edit.to_string());
+    assert!(edit_out.status.success(), "{}", stderr(&edit_out));
+    let formatted = fs::read_to_string(f.path("src/lib.rs")).unwrap();
+    assert!(
+        formatted.contains("pub fn answer() -> i32"),
+        "expected switched model to allow rustfmt, got:\n{formatted}"
+    );
+}

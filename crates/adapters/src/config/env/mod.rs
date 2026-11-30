@@ -347,30 +347,17 @@ impl Unpruned {
     }
 }
 
-const SKIP_SCAN_DIRS: &[&str] = &[
-    ".hg",
-    ".svn",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".tox",
-    ".next",
-    ".nuxt",
-    "vendor",
-    ".idea",
-    ".vscode",
-    ".gradle",
-    ".mvn",
-    "out",
-    "obj",
-];
+/// Standard Cache Directory Tagging header (<https://bford.info/cachedir/>), written by Cargo
+/// (`target/CACHEDIR.TAG`), pytest, mypy, ruff, and similar build/cache tools.
+const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
-fn has_root_marker(dir: &Path) -> bool {
-    dir.join(PROJECT_FILE).is_file() || dir.join(LOCAL_FILE).is_file() || dir.join(".git").exists()
+fn is_valid_cachedir_tag(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
+    file.read_exact(&mut buf).is_ok() && buf == *CACHEDIR_TAG_SIGNATURE
 }
 
 fn same_path_entry(a: &Path, b: &Path) -> bool {
@@ -389,14 +376,112 @@ fn same_path_entry(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn is_skipped_dir(parent: &Path, entry_path: &Path, name: &str, windows: bool) -> bool {
-    if SKIP_SCAN_DIRS.contains(&name) {
+fn entry_matches_name(
+    parent: &Path,
+    entry_path: &Path,
+    name: &str,
+    canonical: &str,
+    windows: bool,
+) -> bool {
+    if name == canonical {
         return true;
     }
-    let Some(canonical) = SKIP_SCAN_DIRS.iter().find(|s| s.eq_ignore_ascii_case(name)) else {
+    name.eq_ignore_ascii_case(canonical)
+        && (windows || same_path_entry(entry_path, &parent.join(canonical)))
+}
+
+fn dir_matches_name(dir: &Path, canonical: &str, windows: bool) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    windows || same_path_entry(entry_path, &parent.join(canonical))
+    if name == canonical {
+        return true;
+    }
+    name.eq_ignore_ascii_case(canonical)
+        && (windows
+            || dir
+                .parent()
+                .is_some_and(|parent| same_path_entry(dir, &parent.join(canonical))))
+}
+
+fn entry_is_file(kind: std::fs::FileType, path: &Path) -> bool {
+    kind.is_file() || (kind.is_symlink() && path.is_file())
+}
+
+fn entry_is_dir(kind: std::fs::FileType, path: &Path) -> bool {
+    kind.is_dir() || (kind.is_symlink() && path.is_dir())
+}
+
+#[derive(Clone, Copy)]
+enum DirKind {
+    Other,
+    NodeModules,
+    Hg,
+    Svn,
+}
+
+impl DirKind {
+    fn of(dir: &Path, windows: bool) -> Self {
+        if dir_matches_name(dir, "node_modules", windows) {
+            Self::NodeModules
+        } else if dir_matches_name(dir, ".hg", windows) {
+            Self::Hg
+        } else if dir_matches_name(dir, ".svn", windows) {
+            Self::Svn
+        } else {
+            Self::Other
+        }
+    }
+}
+
+fn is_generated_or_vcs_marker(
+    dir: &Path,
+    entry_path: &Path,
+    name_str: &str,
+    kind: std::fs::FileType,
+    dir_kind: DirKind,
+    windows: bool,
+) -> bool {
+    if entry_matches_name(dir, entry_path, name_str, "CACHEDIR.TAG", windows)
+        && entry_is_file(kind, entry_path)
+        && is_valid_cachedir_tag(entry_path)
+    {
+        return true;
+    }
+    if entry_matches_name(dir, entry_path, name_str, "pyvenv.cfg", windows)
+        && entry_is_file(kind, entry_path)
+    {
+        return true;
+    }
+    match dir_kind {
+        DirKind::NodeModules => {
+            let pkg_file = [".package-lock.json", ".modules.yaml", ".yarn-integrity"]
+                .iter()
+                .any(|m| {
+                    entry_matches_name(dir, entry_path, name_str, m, windows)
+                        && entry_is_file(kind, entry_path)
+                });
+            let pkg_dir = [".bin", ".pnpm", ".cache"].iter().any(|m| {
+                entry_matches_name(dir, entry_path, name_str, m, windows)
+                    && entry_is_dir(kind, entry_path)
+            });
+            pkg_file || pkg_dir
+        }
+        DirKind::Hg => {
+            let hg_file = ["requires", "dirstate"].iter().any(|m| {
+                entry_matches_name(dir, entry_path, name_str, m, windows)
+                    && entry_is_file(kind, entry_path)
+            });
+            let hg_dir = entry_matches_name(dir, entry_path, name_str, "store", windows)
+                && entry_is_dir(kind, entry_path);
+            hg_file || hg_dir
+        }
+        DirKind::Svn => ["wc.db", "entries"].iter().any(|m| {
+            entry_matches_name(dir, entry_path, name_str, m, windows)
+                && entry_is_file(kind, entry_path)
+        }),
+        DirKind::Other => false,
+    }
 }
 
 fn scan_nested_model_filter(
@@ -406,28 +491,40 @@ fn scan_nested_model_filter(
     unpruned: &Unpruned,
 ) -> bool {
     let mut stack = vec![(start.to_path_buf(), 0usize, check_unmarked, false)];
-    while let Some((dir, depth, check_unmarked, rule_only)) = stack.pop() {
+    let mut deferred: Vec<(PathBuf, usize, bool, bool)> = Vec::new();
+    while let Some((dir, depth, check_unmarked, rule_only)) = stack.pop().or_else(|| deferred.pop())
+    {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut child_dirs: Vec<(PathBuf, Option<String>)> = Vec::new();
+        let check_generated = depth > 0;
+        let dir_kind = if check_generated {
+            DirKind::of(&dir, host.windows)
+        } else {
+            DirKind::Other
+        };
+
+        let mut child_dirs: Vec<PathBuf> = Vec::new();
         let mut marks_root = false;
+        let mut generated_or_vcs = false;
+
         for entry in entries.flatten() {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             let name = entry.file_name();
+            let entry_path = entry.path();
             let Some(name_str) = name.to_str() else {
                 if !kind.is_symlink() && kind.is_dir() {
-                    child_dirs.push((entry.path(), None));
+                    child_dirs.push(entry_path);
                 }
                 continue;
             };
+
             if name_str == PROJECT_FILE || name_str == LOCAL_FILE {
-                marks_root |= kind.is_file() || (kind.is_symlink() && entry.path().is_file());
+                marks_root |= entry_is_file(kind, &entry_path);
                 continue;
             }
-            let entry_path = entry.path();
             if name_str.eq_ignore_ascii_case(PROJECT_FILE) {
                 let canonical = dir.join(PROJECT_FILE);
                 if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
@@ -452,10 +549,26 @@ fn scan_nested_model_filter(
                     continue;
                 }
             }
+
+            if check_generated
+                && !generated_or_vcs
+                && is_generated_or_vcs_marker(
+                    &dir,
+                    &entry_path,
+                    name_str,
+                    kind,
+                    dir_kind,
+                    host.windows,
+                )
+            {
+                generated_or_vcs = true;
+            }
+
             if !kind.is_symlink() && kind.is_dir() {
-                child_dirs.push((entry_path, Some(name_str.to_owned())));
+                child_dirs.push(entry_path);
             }
         }
+
         if depth > 0 && (marks_root || check_unmarked) {
             let env = resolve(&dir, host);
             if !env.models.filter.is_all()
@@ -464,37 +577,24 @@ fn scan_nested_model_filter(
                 return true;
             }
         }
+
         let child_check = check_unmarked && !marks_root;
-        let mut normal_subdirs = Vec::new();
-        let mut marker_subdirs = Vec::new();
-        let mut rule_subdirs = Vec::new();
-        let mut dynamic_subdirs = Vec::new();
-        for (path, name_opt) in child_dirs {
-            let skipped = name_opt
-                .as_deref()
-                .is_some_and(|n| is_skipped_dir(&dir, &path, n, host.windows));
-            if !skipped {
-                normal_subdirs.push((path, rule_only));
-            } else if !rule_only && has_root_marker(&path) {
-                marker_subdirs.push((path, false));
-            } else if unpruned.allows_static(&path, host.windows) {
-                // Entering a skipped directory solely because a `[[project]]` rule may match below
-                // it keeps `rule_only = true`, so unrelated configs inside dependencies stay ignored.
-                rule_subdirs.push((path, true));
-            } else if unpruned.has_dynamic {
-                dynamic_subdirs.push((path, true));
+        // Directories verified as caches (`CACHEDIR.TAG`), virtualenvs (`pyvenv.cfg`),
+        // package-manager `node_modules`, or `.hg`/`.svn` internals (without their own `.git` or
+        // `.hookah*.toml` root marker) are pruned unless a `[[project]]` rule can match below them,
+        // in which case they are only probed in `rule_only` mode.
+        if generated_or_vcs && !marks_root {
+            for sub in child_dirs.into_iter().rev() {
+                if unpruned.allows_static(&sub, host.windows) {
+                    stack.push((sub, depth + 1, child_check, true));
+                } else if unpruned.has_dynamic {
+                    deferred.push((sub, depth + 1, child_check, true));
+                }
             }
-        }
-        // Visit normal directories first, then skipped dirs that are themselves project/Git roots,
-        // then static rule targets, and finally dynamic `{root}` / `{git_root}` probes.
-        for (sub, sub_rule_only) in dynamic_subdirs
-            .into_iter()
-            .rev()
-            .chain(rule_subdirs.into_iter().rev())
-            .chain(marker_subdirs.into_iter().rev())
-            .chain(normal_subdirs.into_iter().rev())
-        {
-            stack.push((sub, depth + 1, child_check, sub_rule_only));
+        } else {
+            for sub in child_dirs.into_iter().rev() {
+                stack.push((sub, depth + 1, child_check, rule_only));
+            }
         }
     }
     false
@@ -974,17 +1074,52 @@ mod tests {
     }
 
     #[test]
-    fn nested_git_checkouts_and_bin_projects_detect_direct_and_inherited_filters() {
-        // Direct filter under `bin/tool/.hookah.toml` without `bin/.git` or user config.
-        let bin_only = Scratch::new();
-        bin_only.write("bin/tool/.hookah.toml", "models = [\"gemini-*\"]\n");
-        assert!(has_model_filter_in_tree(&bin_only.0, &host(&[], false)));
+    fn nested_source_projects_under_common_build_or_output_names_are_detected() {
+        // Plain source directories named `build`, `dist`, `out`, `vendor`, `bin`, `target`
+        // (without `CACHEDIR.TAG`), or `venv` (without `pyvenv.cfg`) are never pruned by name.
+        for dir in ["build", "dist", "out", "vendor", "bin", "target", "venv"] {
+            let t = Scratch::new();
+            t.write(
+                &format!("{dir}/component/.hookah.toml"),
+                "models = [\"gemini-*\"]\n",
+            );
+            assert!(
+                has_model_filter_in_tree(&t.0, &host(&[], false)),
+                "plain {dir}/component"
+            );
+        }
 
-        // Direct and inherited filters under nested Git checkouts named `bin` or a skipped name
-        // like `build`.
-        for nested in ["bin", "build"] {
+        // Verified cache directories (`CACHEDIR.TAG`) and Python virtualenvs (`pyvenv.cfg`) are
+        // pruned unless they carry their own root marker (`.git` / `.hookah*.toml`) or a matching
+        // `[[project]]` rule.
+        let cached = Scratch::new();
+        cached.write(
+            "target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        cached.write("target/dep/.hookah.toml", "models = [\"gemini-*\"]\n");
+        assert!(!has_model_filter_in_tree(&cached.0, &host(&[], false)));
+
+        // A `CACHEDIR.TAG` without the standard signature does not prune the directory.
+        cached.write("target/CACHEDIR.TAG", "not a cache tag\n");
+        assert!(has_model_filter_in_tree(&cached.0, &host(&[], false)));
+
+        let venv = Scratch::new();
+        venv.write(".venv/pyvenv.cfg", "home = /usr/bin\n");
+        venv.write(".venv/lib/pkg/.hookah.toml", "models = [\"gemini-*\"]\n");
+        assert!(!has_model_filter_in_tree(&venv.0, &host(&[], false)));
+
+        // Direct and inherited filters under nested Git checkouts named `bin`, `build`, or
+        // `target` (even when `CACHEDIR.TAG` is present) are detected.
+        for nested in ["bin", "build", "target"] {
             let direct = Scratch::new();
             fs::create_dir_all(direct.0.join(nested).join(".git")).unwrap();
+            if nested == "target" {
+                direct.write(
+                    "target/CACHEDIR.TAG",
+                    "Signature: 8a477f597d28d172789f06886806bc55\n",
+                );
+            }
             direct.write(
                 &format!("{nested}/tool/.hookah.toml"),
                 "models = [\"gemini-*\"]\n",
@@ -1017,6 +1152,7 @@ mod tests {
         assert_eq!(has_model_filter_in_tree(&t.0, &h), resolved_restricted);
 
         let mixed_dep = Scratch::new();
+        mixed_dep.write("Node_Modules/.package-lock.json", "{}");
         mixed_dep.write("Node_Modules/dep/.hookah.toml", "models = [\"gemini-*\"]\n");
         let aliased_to_lower = same_path_entry(
             &mixed_dep.0.join("Node_Modules"),
@@ -1032,6 +1168,7 @@ mod tests {
     fn dynamic_git_root_rule_finds_deep_checkouts_without_unpruning_unrelated_dependencies() {
         let t = Scratch::new();
         fs::create_dir(t.0.join(".git")).unwrap();
+        t.write("node_modules/.package-lock.json", "{}");
         fs::create_dir_all(t.0.join("node_modules/dep/.git")).unwrap();
         t.write("node_modules/dep/.hookah.toml", "models = [\"gemini-*\"]\n");
         let tools_rule = "[[project]]\npath = \"{git_root}/tools\"\nmodels = [\"gemini-*\"]\n";
@@ -1057,14 +1194,18 @@ mod tests {
         }
         fs::write(&cfg, tools_rule).unwrap();
 
-        // A nested checkout deeper inside a skipped directory (`build/sdk/.git`) IS found when
-        // `{git_root}/tools` actually matches `build/sdk/tools`, while a later `"*"` override
-        // clears it.
-        fs::create_dir_all(t.0.join("build/sdk/.git")).unwrap();
-        t.write("build/sdk/tools/.hookah.toml", "");
+        // A nested checkout deeper inside a verified cache directory (`target/CACHEDIR.TAG` with
+        // `target/sdk/.git`) IS found when `{git_root}/tools` actually matches `target/sdk/tools`,
+        // while a later `"*"` override clears it.
+        t.write(
+            "target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        fs::create_dir_all(t.0.join("target/sdk/.git")).unwrap();
+        t.write("target/sdk/tools/.hookah.toml", "");
         assert!(has_model_filter_in_tree(&t.0, &h));
         let sdk_tools =
-            t.0.join("build/sdk/tools")
+            t.0.join("target/sdk/tools")
                 .to_string_lossy()
                 .replace('\\', "/");
         fs::write(
@@ -1074,23 +1215,28 @@ mod tests {
         .unwrap();
         assert!(!has_model_filter_in_tree(&t.0, &h));
 
-        // A dynamic rule targeting a skipped directory under a nested Git checkout still finds it
+        // A dynamic rule targeting a cache directory under a nested Git checkout still finds it
         // without unpruning unrelated `node_modules`.
         let t2 = Scratch::new();
         fs::create_dir(t2.0.join(".git")).unwrap();
         fs::create_dir_all(t2.0.join("build/.git")).unwrap();
+        t2.write("build/node_modules/.package-lock.json", "{}");
         t2.write(
             "build/node_modules/dep/.hookah.toml",
             "models = [\"gemini-*\"]\n",
         );
         let cfg2 = t2.write(
             "user.toml",
-            "[[project]]\npath = \"{git_root}/out\"\nmodels = [\"gemini-*\"]\n",
+            "[[project]]\npath = \"{git_root}/target\"\nmodels = [\"gemini-*\"]\n",
         );
         let h2 = host(&[(CONFIG_VAR, &cfg2.to_string_lossy())], cfg!(windows));
         assert!(!has_model_filter_in_tree(&t2.0, &h2));
 
-        t2.write("build/out/tool/.hookah.toml", "");
+        t2.write(
+            "build/target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        t2.write("build/target/tool/.hookah.toml", "");
         assert!(has_model_filter_in_tree(&t2.0, &h2));
     }
 
