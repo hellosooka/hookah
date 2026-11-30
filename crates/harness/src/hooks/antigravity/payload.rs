@@ -116,6 +116,7 @@ pub fn parse(stdin: &str) -> Result<Payload, PayloadError> {
         transcript: clean_transcript(input.transcript_path, roots.first().map(PathBuf::as_path)),
         session: (!session.is_empty()).then(|| session.clone()),
         cwd: roots.first().cloned(),
+        roots: roots.clone(),
         ..ModelHint::default()
     };
     Ok(Payload {

@@ -1921,3 +1921,126 @@ fn claude_post_model_switch_without_cwd_updates_cached_model() {
         "expected switched model to allow rustfmt, got:\n{formatted}"
     );
 }
+
+#[test]
+fn claude_switch_under_star_override_and_fresh_switch_without_cwd_stay_accurate() {
+    // 1. Existing cached excluded model -> switch to allowed model while HOOKAH_MODELS="*" is set
+    //    -> remove HOOKAH_MODELS -> model-less edit resolves the new allowed model.
+    let f = Fixture::new("claude-switch-star", CLEAN_LIB);
+    f.write(".hookah.toml", "models = [\"claude-opus-*\"]\n");
+
+    let start = serde_json::json!({
+        "session_id": "star-stale",
+        "cwd": f.root,
+        "hook_event_name": "SessionStart",
+        "model": "claude-sonnet-4-6"
+    });
+    assert!(
+        f.hookah(&["hook", "claude"], &start.to_string())
+            .status
+            .success()
+    );
+
+    let switch = serde_json::json!({
+        "session_id": "star-stale",
+        "cwd": f.root,
+        "hook_event_name": "PostModelSwitch",
+        "to_model": "claude-opus-4-6"
+    });
+    assert!(
+        f.hookah_with(
+            &["hook", "claude"],
+            &switch.to_string(),
+            &[("HOOKAH_MODELS", "*")]
+        )
+        .status
+        .success()
+    );
+
+    f.write("src/lib.rs", "pub fn answer()->i32{43}\n");
+    let edit = serde_json::json!({
+        "session_id": "star-stale",
+        "cwd": f.root,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": f.path("src/lib.rs")}
+    });
+    let edit_out = f.hookah(&["hook", "claude"], &edit.to_string());
+    assert!(edit_out.status.success(), "{}", stderr(&edit_out));
+    let formatted = fs::read_to_string(f.path("src/lib.rs")).unwrap();
+    assert!(
+        formatted.contains("pub fn answer() -> i32"),
+        "expected updated model after removing HOOKAH_MODELS=*, got:\n{formatted}"
+    );
+
+    // 2. Fresh session with empty cache + HOOKAH_MODELS restriction + PostModelSwitch omitting cwd
+    //    caches the switched model so the next model-less edit runs.
+    let fresh = Fixture::new("claude-fresh-no-cwd", CLEAN_LIB);
+    let fresh_switch = serde_json::json!({
+        "session_id": "fresh-no-cwd",
+        "hook_event_name": "PostModelSwitch",
+        "to_model": "claude-opus-4-6"
+    });
+    assert!(
+        fresh
+            .hookah_with(
+                &["hook", "claude"],
+                &fresh_switch.to_string(),
+                &[("HOOKAH_MODELS", "claude-opus-*")]
+            )
+            .status
+            .success()
+    );
+    fresh.write("src/lib.rs", "pub fn answer()->i32{45}\n");
+    let fresh_edit = serde_json::json!({
+        "session_id": "fresh-no-cwd",
+        "cwd": fresh.root,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": fresh.path("src/lib.rs")}
+    });
+    let fresh_out = fresh.hookah_with(
+        &["hook", "claude"],
+        &fresh_edit.to_string(),
+        &[("HOOKAH_MODELS", "claude-opus-*")],
+    );
+    assert!(fresh_out.status.success(), "{}", stderr(&fresh_out));
+    let fresh_formatted = fs::read_to_string(fresh.path("src/lib.rs")).unwrap();
+    assert!(
+        fresh_formatted.contains("pub fn answer() -> i32"),
+        "expected fresh switch without cwd to allow rustfmt, got:\n{fresh_formatted}"
+    );
+}
+
+#[test]
+fn cursor_caches_session_model_when_only_secondary_workspace_is_filtered() {
+    let primary = Fixture::new("cursor-primary-unfiltered", CLEAN_LIB);
+    let secondary = Fixture::new("cursor-secondary-filtered", CLEAN_LIB);
+    secondary.write(".hookah.toml", "models = [\"gemini-4-*\"]\n");
+    secondary.write("src/lib.rs", "pub fn answer()->i32{46}\n");
+
+    let roots = [primary.root.clone(), secondary.root.clone()];
+    let start = serde_json::json!({
+        "conversation_id": "cursor-multi",
+        "hook_event_name": "sessionStart",
+        "workspace_roots": roots,
+        "model": "gemini-4-neon-low"
+    });
+    let start_out = primary.hookah(&["hook", "cursor"], &start.to_string());
+    assert!(start_out.status.success(), "{}", stderr(&start_out));
+
+    let edit = serde_json::json!({
+        "conversation_id": "cursor-multi",
+        "hook_event_name": "afterFileEdit",
+        "workspace_roots": [primary.root, secondary.root],
+        "file_path": secondary.path("src/lib.rs"),
+        "edits": []
+    });
+    let edit_out = primary.hookah(&["hook", "cursor"], &edit.to_string());
+    assert!(edit_out.status.success(), "{}", stderr(&edit_out));
+    let formatted = fs::read_to_string(secondary.path("src/lib.rs")).unwrap();
+    assert!(
+        formatted.contains("pub fn answer() -> i32"),
+        "expected Cursor secondary workspace edit to resolve cached model, got:\n{formatted}"
+    );
+}

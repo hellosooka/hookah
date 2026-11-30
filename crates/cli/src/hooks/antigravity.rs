@@ -72,7 +72,8 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
             response
         }
         Event::BeforeModel => {
-            let response = match feedback().and_then(|store| {
+            model::record_antigravity_model(&payload.roots, &payload.model, &gate, true);
+            match feedback().and_then(|store| {
                 store.take_where(|scope| gate.allows(scope.unwrap_or(root.as_path())))
             }) {
                 Ok(messages) if !messages.is_empty() => antigravity::inject(messages.join("\n")),
@@ -81,9 +82,7 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
                     stderr: feedback_warning(error),
                     ..antigravity::acknowledge()
                 },
-            };
-            model::record_antigravity_model(&payload.roots, &payload.model, &gate, true);
-            response
+            }
         }
         Event::Stop { eligible: true } => {
             let outcomes = payload

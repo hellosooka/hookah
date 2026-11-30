@@ -225,19 +225,43 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
     out
 }
 
-/// True when `HOOKAH_MODELS` is explicitly set in the environment to allow all models (e.g. `"*"`),
-/// overriding every config file across the entire workspace.
-pub fn models_env_allows_all(host: &Host) -> bool {
-    let Some(raw) = (host.var)(MODELS_VAR) else {
+/// True if global configuration (`HOOKAH_MODELS` or the user config file) currently defines any
+/// model restriction, without needing a workspace directory.
+///
+/// Used when a model-switch event omits `cwd` so a fresh session still caches the switched model
+/// when global filtering is active, while leaving default unfiltered installations untouched.
+pub fn has_global_model_filter(host: &Host) -> bool {
+    if let Some(raw) = (host.var)(MODELS_VAR) {
+        let parts: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !parts.is_empty() {
+            return !ModelFilter::from_patterns(parts).is_all();
+        }
+    }
+    let Some(user_path) = host.user_config() else {
         return false;
     };
-    let parts: Vec<String> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    !parts.is_empty() && ModelFilter::from_patterns(parts).is_all()
+    let Ok(content) = std::fs::read_to_string(user_path) else {
+        return false;
+    };
+    let Ok(parsed) = file::parse(&content) else {
+        return false;
+    };
+    let top_restricted = parsed
+        .models
+        .as_ref()
+        .is_some_and(|list| !ModelFilter::from_patterns(list.iter().cloned()).is_all());
+    let any_section_restricted = parsed.project.iter().any(|section| {
+        section
+            .models
+            .as_ref()
+            .is_some_and(|list| !ModelFilter::from_patterns(list.iter().cloned()).is_all())
+    });
+    top_restricted || any_section_restricted
 }
 
 /// True if `dir` itself, a matching `[[project]]` section of the user config, `HOOKAH_MODELS`, or
@@ -268,11 +292,12 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
         .as_deref()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|content| file::parse(&content).ok());
+    let home = host.home();
     let mut check_unmarked = false;
     let mut unpruned = Unpruned::default();
     if let Some(parsed) = user_parsed {
-        let home = host.home();
         let user_text = resolved.user_config.as_deref().map(text);
+        let dir_text = text(&dir);
         let (root_text, git_text) = (text(&resolved.root), text(&resolved.git_root));
         let ctx = Context {
             home: home.as_deref(),
@@ -280,15 +305,10 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
             git_root: &git_text,
             var: &*host.var,
         };
-        let top_restricted = parsed
-            .models
-            .as_ref()
-            .is_some_and(|list| !ModelFilter::from_patterns(list.iter().cloned()).is_all());
         let any_dynamic = parsed
             .project
             .iter()
             .any(|s| s.path.contains("{root}") || s.path.contains("{git_root}"));
-        let mut any_section_restricted = false;
         for section in &parsed.project {
             let restricted = section
                 .models
@@ -297,7 +317,6 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
             if !restricted {
                 continue;
             }
-            any_section_restricted = true;
             if let Some(user_text) = &user_text {
                 unpruned
                     .rule_sources
@@ -305,11 +324,16 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
             }
             if section.path.contains("{root}") || section.path.contains("{git_root}") {
                 unpruned.has_dynamic = true;
+                unpruned.dynamic_patterns.push(section.path.clone());
                 continue;
             }
             let expanded = expand(&section.path, &ctx);
-            // If a static pattern already matched `resolved.root` and `resolved` stayed `All`, a
-            // later static section matching `resolved.root` (and thus every descendant) overrode it.
+            // Ignore static sections that cannot match `dir` or any descendant of `dir`, and
+            // static sections that already matched `resolved.root` (since `resolved` stayed `All`,
+            // a later static section matching `resolved.root` overrode them for the whole subtree).
+            if !may_match_tree(&expanded, &dir_text, host.windows) {
+                continue;
+            }
             let already_overridden_at_root =
                 !any_dynamic && matches(&expanded, &root_text, host.windows);
             if !already_overridden_at_root {
@@ -317,16 +341,19 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
             }
         }
         // Without an enclosing config or Git root, unmarked directories can match user project
-        // rules under their own paths. Once a root is established, only a new root can change the
-        // filter.
-        check_unmarked = resolved.root == dir && (top_restricted || any_section_restricted);
+        // rules under their own paths—but only when at least one relevant static or dynamic rule
+        // can actually match inside `dir`. Once a root is established, only a new root can change
+        // the filter.
+        check_unmarked =
+            resolved.root == dir && (!unpruned.static_patterns.is_empty() || unpruned.has_dynamic);
     }
-    scan_nested_model_filter(&dir, host, check_unmarked, &unpruned)
+    scan_nested_model_filter(&dir, home.as_deref(), host, check_unmarked, &unpruned)
 }
 
 #[derive(Default)]
 struct Unpruned {
     static_patterns: Vec<String>,
+    dynamic_patterns: Vec<String>,
     has_dynamic: bool,
     rule_sources: Vec<String>,
 }
@@ -340,6 +367,29 @@ impl Unpruned {
         self.static_patterns
             .iter()
             .any(|p| may_match_tree(p, &sub_text, windows))
+    }
+
+    fn matches_unmarked(&self, dir: &Path, home: Option<&str>, host: &Host) -> bool {
+        let dir_text = text(dir);
+        if self
+            .static_patterns
+            .iter()
+            .any(|p| matches(p, &dir_text, host.windows))
+        {
+            return true;
+        }
+        if self.dynamic_patterns.is_empty() {
+            return false;
+        }
+        let ctx = Context {
+            home,
+            root: &dir_text,
+            git_root: &dir_text,
+            var: &*host.var,
+        };
+        self.dynamic_patterns
+            .iter()
+            .any(|raw| matches(&expand(raw, &ctx), &dir_text, host.windows))
     }
 
     fn matches_rule_source(&self, source: Option<&str>) -> bool {
@@ -408,10 +458,6 @@ fn entry_is_file(kind: std::fs::FileType, path: &Path) -> bool {
     kind.is_file() || (kind.is_symlink() && path.is_file())
 }
 
-fn entry_is_dir(kind: std::fs::FileType, path: &Path) -> bool {
-    kind.is_dir() || (kind.is_symlink() && path.is_dir())
-}
-
 #[derive(Clone, Copy)]
 enum DirKind {
     Other,
@@ -442,50 +488,50 @@ fn is_generated_or_vcs_marker(
     dir_kind: DirKind,
     windows: bool,
 ) -> bool {
-    if entry_matches_name(dir, entry_path, name_str, "CACHEDIR.TAG", windows)
-        && entry_is_file(kind, entry_path)
+    // Per https://bford.info/cachedir/, a cache tag must be a regular file (never a symlink).
+    if kind.is_file()
+        && entry_matches_name(dir, entry_path, name_str, "CACHEDIR.TAG", windows)
         && is_valid_cachedir_tag(entry_path)
     {
         return true;
     }
-    if entry_matches_name(dir, entry_path, name_str, "pyvenv.cfg", windows)
-        && entry_is_file(kind, entry_path)
-    {
+    if kind.is_file() && entry_matches_name(dir, entry_path, name_str, "pyvenv.cfg", windows) {
         return true;
     }
     match dir_kind {
         DirKind::NodeModules => {
-            let pkg_file = [".package-lock.json", ".modules.yaml", ".yarn-integrity"]
-                .iter()
-                .any(|m| {
-                    entry_matches_name(dir, entry_path, name_str, m, windows)
-                        && entry_is_file(kind, entry_path)
-                });
-            let pkg_dir = [".bin", ".pnpm", ".cache"].iter().any(|m| {
-                entry_matches_name(dir, entry_path, name_str, m, windows)
-                    && entry_is_dir(kind, entry_path)
-            });
+            let pkg_file = kind.is_file()
+                && [".package-lock.json", ".modules.yaml", ".yarn-integrity"]
+                    .iter()
+                    .any(|m| entry_matches_name(dir, entry_path, name_str, m, windows));
+            let pkg_dir = kind.is_dir()
+                && [".bin", ".pnpm", ".cache"]
+                    .iter()
+                    .any(|m| entry_matches_name(dir, entry_path, name_str, m, windows));
             pkg_file || pkg_dir
         }
         DirKind::Hg => {
-            let hg_file = ["requires", "dirstate"].iter().any(|m| {
-                entry_matches_name(dir, entry_path, name_str, m, windows)
-                    && entry_is_file(kind, entry_path)
-            });
-            let hg_dir = entry_matches_name(dir, entry_path, name_str, "store", windows)
-                && entry_is_dir(kind, entry_path);
+            let hg_file = kind.is_file()
+                && ["requires", "dirstate"]
+                    .iter()
+                    .any(|m| entry_matches_name(dir, entry_path, name_str, m, windows));
+            let hg_dir =
+                kind.is_dir() && entry_matches_name(dir, entry_path, name_str, "store", windows);
             hg_file || hg_dir
         }
-        DirKind::Svn => ["wc.db", "entries"].iter().any(|m| {
-            entry_matches_name(dir, entry_path, name_str, m, windows)
-                && entry_is_file(kind, entry_path)
-        }),
+        DirKind::Svn => {
+            kind.is_file()
+                && ["wc.db", "entries"]
+                    .iter()
+                    .any(|m| entry_matches_name(dir, entry_path, name_str, m, windows))
+        }
         DirKind::Other => false,
     }
 }
 
 fn scan_nested_model_filter(
     start: &Path,
+    home: Option<&str>,
     host: &Host,
     check_unmarked: bool,
     unpruned: &Unpruned,
@@ -569,7 +615,9 @@ fn scan_nested_model_filter(
             }
         }
 
-        if depth > 0 && (marks_root || check_unmarked) {
+        if depth > 0
+            && (marks_root || (check_unmarked && unpruned.matches_unmarked(&dir, home, host)))
+        {
             let env = resolve(&dir, host);
             if !env.models.filter.is_all()
                 && (!rule_only || unpruned.matches_rule_source(env.models.source.as_deref()))
@@ -1103,6 +1151,36 @@ mod tests {
         // A `CACHEDIR.TAG` without the standard signature does not prune the directory.
         cached.write("target/CACHEDIR.TAG", "not a cache tag\n");
         assert!(has_model_filter_in_tree(&cached.0, &host(&[], false)));
+
+        // Per https://bford.info/cachedir/, a symlinked `CACHEDIR.TAG` is not a valid cache tag.
+        #[cfg(unix)]
+        {
+            let linked = Scratch::new();
+            let real_tag = linked.write(
+                "real-tag.txt",
+                "Signature: 8a477f597d28d172789f06886806bc55\n",
+            );
+            linked.write("build/component/.hookah.toml", "models = [\"gemini-*\"]\n");
+            std::os::unix::fs::symlink(&real_tag, linked.0.join("build/CACHEDIR.TAG")).unwrap();
+            assert!(has_model_filter_in_tree(&linked.0, &host(&[], false)));
+        }
+
+        // Global model filter detection works without a workspace path.
+        assert!(!has_global_model_filter(&host(&[], false)));
+        assert!(!has_global_model_filter(&host(&[(MODELS_VAR, "*")], false)));
+        assert!(has_global_model_filter(&host(
+            &[(MODELS_VAR, "gemini-*")],
+            false
+        )));
+        let user_cfg = cached.write("global-user.toml", "models = [\"gemini-*\"]\n");
+        assert!(has_global_model_filter(&host(
+            &[(CONFIG_VAR, &user_cfg.to_string_lossy())],
+            false
+        )));
+        assert!(!has_global_model_filter(&host(
+            &[(CONFIG_VAR, &user_cfg.to_string_lossy()), (MODELS_VAR, "*"),],
+            false
+        )));
 
         let venv = Scratch::new();
         venv.write(".venv/pyvenv.cfg", "home = /usr/bin\n");

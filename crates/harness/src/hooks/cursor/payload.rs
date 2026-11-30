@@ -40,6 +40,17 @@ struct Payload {
 }
 
 impl Payload {
+    /// All absolute workspace roots reported by Cursor, deduplicated in payload order.
+    fn roots(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for root in self.workspace_roots.as_deref().unwrap_or_default() {
+            if root.is_absolute() && !out.contains(root) {
+                out.push(root.clone());
+            }
+        }
+        out
+    }
+
     /// The first workspace root that is an absolute path.
     fn root(&self) -> Option<&Path> {
         self.workspace_roots
@@ -66,11 +77,13 @@ pub fn parse(stdin: &str) -> Result<Invocation, PayloadError> {
 /// Parses a Cursor hook payload along with its model metadata.
 pub fn parse_event(stdin: &str) -> Result<Parsed, PayloadError> {
     let p: Payload = serde_json::from_str(stdin).map_err(|e| PayloadError(e.to_string()))?;
+    let roots = p.roots();
     let model = ModelHint {
         model: clean_model(p.model.clone()),
         transcript: clean_transcript(p.transcript_path.clone(), p.root()),
         session: p.session(),
-        cwd: p.root().map(Path::to_path_buf),
+        cwd: roots.first().cloned(),
+        roots,
         ..ModelHint::default()
     };
     let invocation = match p.hook_event_name.as_deref() {

@@ -70,6 +70,7 @@ pub fn parse_event(stdin: &str) -> Result<Parsed, PayloadError> {
         transcript: clean_transcript(transcript_raw, p.cwd.as_deref()),
         session: p.session_id.clone().filter(|s| !s.is_empty()),
         cwd: p.cwd.clone().filter(|c| c.is_absolute()),
+        roots: Vec::new(),
         is_subagent,
         model_switch,
     };

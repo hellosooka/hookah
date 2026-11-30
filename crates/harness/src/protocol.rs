@@ -143,6 +143,9 @@ pub struct ModelHint {
     pub session: Option<String>,
     /// Absolute working directory of the session, if reported.
     pub cwd: Option<PathBuf>,
+    /// All absolute workspace roots reported by multi-root harnesses (such as Cursor and
+    /// Antigravity), preserving payload order.
+    pub roots: Vec<PathBuf>,
     /// True when the event belongs to a subagent whose model is separate from the parent session.
     pub is_subagent: bool,
     /// True when the payload represents an explicit mid-session model switch (`PostModelSwitch`).
