@@ -9,7 +9,9 @@
 //! during read-only lookups. Everything fails open: cache errors are silently ignored.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,10 @@ pub struct ResolvedModel {
 struct Record {
     model: String,
     at_ms: u128,
+    /// Nanosecond wall-clock arrival timestamp of the hook event that produced this record, used
+    /// so an older overlapping hook process cannot overwrite a newer event's model update.
+    #[serde(default)]
+    at_ns: Option<u128>,
     /// True when written by an explicit mid-session switch (`PostModelSwitch`), so late pre-switch
     /// transcript flushes or untimestamped entries cannot undo it.
     from_switch: bool,
@@ -49,6 +55,21 @@ struct Record {
     /// not advance this offset.
     #[serde(default)]
     transcript_model_offset: Option<u64>,
+}
+
+impl Record {
+    fn timestamp_ns(&self) -> u128 {
+        self.at_ns
+            .unwrap_or_else(|| self.at_ms.saturating_mul(1_000_000))
+    }
+}
+
+/// Current wall-clock timestamp in nanoseconds since the Unix epoch.
+pub fn now_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 /// True if a cached session-model file already exists for `(harness, session)`.
@@ -75,12 +96,67 @@ pub fn record(
     from_switch: bool,
     transcript_path: Option<&Path>,
 ) {
+    record_at(
+        harness,
+        session,
+        model,
+        now_ns(),
+        from_switch,
+        transcript_path,
+    );
+}
+
+/// Like [`record`], using `arrival_ns` (captured when the hook event arrived) so a slower older
+/// hook process cannot overwrite a newer event's model update.
+pub fn record_at(
+    harness: &str,
+    session: &str,
+    model: &str,
+    arrival_ns: u128,
+    from_switch: bool,
+    transcript_path: Option<&Path>,
+) {
     let Ok(dir) = sessions_cache_dir() else {
         return;
     };
-    record_in(&dir, harness, session, model, from_switch, transcript_path);
+    record_in_at(
+        &dir,
+        harness,
+        session,
+        model,
+        arrival_ns,
+        from_switch,
+        transcript_path,
+        false,
+    );
 }
 
+/// Like [`record_at`], but only creates the cache file if none exists yet and never overwrites
+/// an existing record.
+pub fn record_if_absent(
+    harness: &str,
+    session: &str,
+    model: &str,
+    arrival_ns: u128,
+    from_switch: bool,
+    transcript_path: Option<&Path>,
+) {
+    let Ok(dir) = sessions_cache_dir() else {
+        return;
+    };
+    record_in_at(
+        &dir,
+        harness,
+        session,
+        model,
+        arrival_ns,
+        from_switch,
+        transcript_path,
+        true,
+    );
+}
+
+#[cfg(test)]
 fn record_in(
     dir: &Path,
     harness: &str,
@@ -89,18 +165,69 @@ fn record_in(
     from_switch: bool,
     transcript_path: Option<&Path>,
 ) {
+    record_in_at(
+        dir,
+        harness,
+        session,
+        model,
+        now_ns(),
+        from_switch,
+        transcript_path,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_in_at(
+    dir: &Path,
+    harness: &str,
+    session: &str,
+    model: &str,
+    arrival_ns: u128,
+    from_switch: bool,
+    transcript_path: Option<&Path>,
+    only_if_absent: bool,
+) {
     let model = model.trim();
     if harness.is_empty() || session.is_empty() || model.is_empty() {
         return;
     }
     let path = record_file(dir, harness, session);
+    if only_if_absent {
+        if path.exists() {
+            return;
+        }
+    } else if let Some(existing) = read_record(&path)
+        && existing.timestamp_ns() > arrival_ns
+    {
+        return;
+    }
     let transcript_model_offset =
         transcript_path.and_then(|p| match transcript::latest_model_state(p) {
             transcript::TranscriptRead::Found(entry) => Some(entry.end_offset),
             transcript::TranscriptRead::Empty => Some(0),
             transcript::TranscriptRead::Unreadable => None,
         });
-    let _ = write_record(&path, model, now_ms(), from_switch, transcript_model_offset);
+    let at_ms = arrival_ns / 1_000_000;
+    let _ = if only_if_absent {
+        write_record_if_absent(
+            &path,
+            model,
+            at_ms,
+            Some(arrival_ns),
+            from_switch,
+            transcript_model_offset,
+        )
+    } else {
+        write_record_full(
+            &path,
+            model,
+            at_ms,
+            Some(arrival_ns),
+            from_switch,
+            transcript_model_offset,
+        )
+    };
 }
 
 /// Resolves the model for a hook event that did not include `model` directly.
@@ -229,10 +356,35 @@ fn record_file(dir: &Path, harness: &str, session: &str) -> PathBuf {
     dir.join(format!("{SESSION_MODEL_PREFIX}{key:016x}.json"))
 }
 
+fn temp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("tmp-{}-{seq}", std::process::id()))
+}
+
+#[cfg(test)]
 fn write_record(
     path: &Path,
     model: &str,
     at_ms: u128,
+    from_switch: bool,
+    transcript_model_offset: Option<u64>,
+) -> std::io::Result<()> {
+    write_record_full(
+        path,
+        model,
+        at_ms,
+        None,
+        from_switch,
+        transcript_model_offset,
+    )
+}
+
+fn write_record_full(
+    path: &Path,
+    model: &str,
+    at_ms: u128,
+    at_ns: Option<u128>,
     from_switch: bool,
     transcript_model_offset: Option<u64>,
 ) -> std::io::Result<()> {
@@ -242,15 +394,53 @@ fn write_record(
     let record = Record {
         model: model.to_owned(),
         at_ms,
+        at_ns,
         from_switch,
         transcript_model_offset,
     };
     let bytes = serde_json::to_vec(&record)?;
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let tmp = temp_path(path);
     let saved = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
     if saved.is_err() {
         let _ = fs::remove_file(tmp);
     }
+    saved
+}
+
+fn write_record_if_absent(
+    path: &Path,
+    model: &str,
+    at_ms: u128,
+    at_ns: Option<u128>,
+    from_switch: bool,
+    transcript_model_offset: Option<u64>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let record = Record {
+        model: model.to_owned(),
+        at_ms,
+        at_ns,
+        from_switch,
+        transcript_model_offset,
+    };
+    let bytes = serde_json::to_vec(&record)?;
+    let tmp = temp_path(path);
+    let saved = fs::write(&tmp, &bytes).and_then(|()| match fs::hard_link(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => file.write_all(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        },
+    });
+    let _ = fs::remove_file(tmp);
     saved
 }
 
@@ -267,6 +457,7 @@ fn read_record(path: &Path) -> Option<Record> {
     })
 }
 
+#[cfg(test)]
 fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -545,6 +736,85 @@ mod tests {
                 model: "claude-sonnet-4-6".into(),
                 origin: ModelOrigin::SessionCache,
             })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_arrival_timestamp_and_record_if_absent_never_overwrite_newer_model() {
+        let dir = scratch("arrival-order");
+        let sessions = dir.join("sessions");
+
+        // Newer event records Claude at t = 2_000_000_000 ns.
+        record_in_at(
+            &sessions,
+            "antigravity",
+            "ses-race",
+            "claude-opus-4-6",
+            2_000_000_000,
+            true,
+            None,
+            false,
+        );
+        // Older overlapping event arriving at t = 1_000_000_000 ns must not overwrite Claude.
+        record_in_at(
+            &sessions,
+            "antigravity",
+            "ses-race",
+            "gemini-4-neon-low",
+            1_000_000_000,
+            true,
+            None,
+            false,
+        );
+        assert_eq!(
+            resolve_in(Some(&sessions), "antigravity", Some("ses-race"), None, true,)
+                .map(|r| r.model)
+                .as_deref(),
+            Some("claude-opus-4-6")
+        );
+
+        // `only_if_absent` never overwrites an existing record even with a newer timestamp.
+        record_in_at(
+            &sessions,
+            "antigravity",
+            "ses-race",
+            "gemini-4-neon-low",
+            3_000_000_000,
+            true,
+            None,
+            true,
+        );
+        assert_eq!(
+            resolve_in(Some(&sessions), "antigravity", Some("ses-race"), None, true,)
+                .map(|r| r.model)
+                .as_deref(),
+            Some("claude-opus-4-6")
+        );
+
+        // `only_if_absent` creates the record when no session file exists yet.
+        record_in_at(
+            &sessions,
+            "antigravity",
+            "ses-fresh",
+            "gemini-4-neon-low",
+            3_000_000_000,
+            true,
+            None,
+            true,
+        );
+        assert_eq!(
+            resolve_in(
+                Some(&sessions),
+                "antigravity",
+                Some("ses-fresh"),
+                None,
+                true,
+            )
+            .map(|r| r.model)
+            .as_deref(),
+            Some("gemini-4-neon-low")
         );
 
         let _ = fs::remove_dir_all(&dir);

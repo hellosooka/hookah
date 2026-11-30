@@ -22,13 +22,17 @@ mod runner;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use hookah_domain::model::ModelFilter;
 
 pub use runner::ProjectEnvRunner;
 
-use expand::{CompiledPattern, Context, expand, matches, may_match_tree, normalize_cow};
+use expand::{
+    CompiledPattern, Context, expand, matches, matches_against_segs, may_match_tree, normalize_cow,
+};
 
 /// Project config file shared with the team.
 pub const PROJECT_FILE: &str = ".hookah.toml";
@@ -325,8 +329,9 @@ pub fn has_model_filter_in_trees_until(
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|content| file::parse(&content).ok());
     let home = host.home();
-    let mut scanners = Vec::with_capacity(roots.len());
-    for root in roots {
+    let mut queues = Vec::with_capacity(roots.len());
+    let mut unpruned_list = Vec::with_capacity(roots.len());
+    for (root_idx, root) in roots.iter().enumerate() {
         let dir = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let resolved = resolve(&dir, host);
         if !resolved.models.filter.is_all() {
@@ -388,19 +393,32 @@ pub fn has_model_filter_in_trees_until(
             check_unmarked = resolved.root == dir
                 && (!unpruned.static_patterns.is_empty() || unpruned.has_dynamic);
         }
-        scanners.push(RootScanner {
-            queue: VecDeque::from([(dir, 0usize, check_unmarked, false)]),
+        queues.push(RootQueue {
+            queue: VecDeque::from([ScanItem {
+                root_idx,
+                dir,
+                depth: 0,
+                check_unmarked,
+                rule_only: false,
+            }]),
             deferred: VecDeque::new(),
-            unpruned,
         });
+        unpruned_list.push(unpruned);
     }
-    scan_nested_model_filters(&mut scanners, home.as_deref(), host, deadline)
+    scan_nested_model_filters(queues, &unpruned_list, home.as_deref(), host, deadline)
 }
 
-struct RootScanner {
-    queue: VecDeque<(PathBuf, usize, bool, bool)>,
-    deferred: VecDeque<(PathBuf, usize, bool, bool)>,
-    unpruned: Unpruned,
+struct ScanItem {
+    root_idx: usize,
+    dir: PathBuf,
+    depth: usize,
+    check_unmarked: bool,
+    rule_only: bool,
+}
+
+struct RootQueue {
+    queue: VecDeque<ScanItem>,
+    deferred: VecDeque<ScanItem>,
 }
 
 #[derive(Default)]
@@ -416,7 +434,7 @@ impl Unpruned {
         if self.static_patterns.is_empty() {
             return false;
         }
-        let sub_text = text(sub);
+        let sub_text = sub.to_string_lossy();
         let norm = normalize_cow(&sub_text, windows);
         let segs: Vec<&str> = norm.split('/').collect();
         self.static_patterns
@@ -425,13 +443,14 @@ impl Unpruned {
     }
 
     fn matches_unmarked(&self, dir: &Path, home: Option<&str>, host: &Host) -> bool {
-        let dir_text = text(dir);
-        if !self.static_patterns.is_empty() {
-            let norm = normalize_cow(&dir_text, host.windows);
-            let segs: Vec<&str> = norm.split('/').collect();
-            if self.static_patterns.iter().any(|p| p.matches_segs(&segs)) {
-                return true;
-            }
+        if self.static_patterns.is_empty() && self.dynamic_patterns.is_empty() {
+            return false;
+        }
+        let dir_text = dir.to_string_lossy();
+        let norm = normalize_cow(&dir_text, host.windows);
+        let segs: Vec<&str> = norm.split('/').collect();
+        if self.static_patterns.iter().any(|p| p.matches_segs(&segs)) {
+            return true;
         }
         if self.dynamic_patterns.is_empty() {
             return false;
@@ -444,7 +463,7 @@ impl Unpruned {
         };
         self.dynamic_patterns
             .iter()
-            .any(|raw| matches(&expand(raw, &ctx), &dir_text, host.windows))
+            .any(|raw| matches_against_segs(&expand(raw, &ctx), &segs, host.windows))
     }
 
     fn matches_rule_source(&self, source: Option<&str>) -> bool {
@@ -509,10 +528,6 @@ fn dir_matches_name(dir: &Path, canonical: &str, windows: bool) -> bool {
                 .is_some_and(|parent| same_path_entry(dir, &parent.join(canonical))))
 }
 
-fn entry_is_file(kind: std::fs::FileType, path: &Path) -> bool {
-    kind.is_file() || (kind.is_symlink() && path.is_file())
-}
-
 #[derive(Clone, Copy)]
 enum DirKind {
     Other,
@@ -537,20 +552,25 @@ impl DirKind {
 
 fn is_generated_or_vcs_marker(
     dir: &Path,
-    entry_path: &Path,
+    entry: &std::fs::DirEntry,
     name_str: &str,
     kind: std::fs::FileType,
     dir_kind: DirKind,
     windows: bool,
 ) -> bool {
     // Per https://bford.info/cachedir/, a cache tag must be a regular file (never a symlink).
-    if kind.is_file()
-        && entry_matches_name(dir, entry_path, name_str, "CACHEDIR.TAG", windows)
-        && is_valid_cachedir_tag(entry_path)
-    {
-        return true;
+    if kind.is_file() && name_str.eq_ignore_ascii_case("CACHEDIR.TAG") {
+        let entry_path = entry.path();
+        if entry_matches_name(dir, &entry_path, name_str, "CACHEDIR.TAG", windows)
+            && is_valid_cachedir_tag(&entry_path)
+        {
+            return true;
+        }
     }
-    if kind.is_file() && entry_matches_name(dir, entry_path, name_str, "pyvenv.cfg", windows) {
+    if kind.is_file()
+        && name_str.eq_ignore_ascii_case("pyvenv.cfg")
+        && entry_matches_name(dir, &entry.path(), name_str, "pyvenv.cfg", windows)
+    {
         return true;
     }
     match dir_kind {
@@ -558,175 +578,462 @@ fn is_generated_or_vcs_marker(
             let pkg_file = kind.is_file()
                 && [".package-lock.json", ".modules.yaml", ".yarn-integrity"]
                     .iter()
-                    .any(|m| entry_matches_name(dir, entry_path, name_str, m, windows));
+                    .any(|m| {
+                        name_str.eq_ignore_ascii_case(m)
+                            && entry_matches_name(dir, &entry.path(), name_str, m, windows)
+                    });
             let pkg_dir = kind.is_dir()
-                && [".bin", ".pnpm", ".cache"]
-                    .iter()
-                    .any(|m| entry_matches_name(dir, entry_path, name_str, m, windows));
+                && [".bin", ".pnpm", ".cache"].iter().any(|m| {
+                    name_str.eq_ignore_ascii_case(m)
+                        && entry_matches_name(dir, &entry.path(), name_str, m, windows)
+                });
             pkg_file || pkg_dir
         }
         DirKind::Hg => {
             let hg_file = kind.is_file()
-                && ["requires", "dirstate"]
-                    .iter()
-                    .any(|m| entry_matches_name(dir, entry_path, name_str, m, windows));
-            let hg_dir =
-                kind.is_dir() && entry_matches_name(dir, entry_path, name_str, "store", windows);
+                && ["requires", "dirstate"].iter().any(|m| {
+                    name_str.eq_ignore_ascii_case(m)
+                        && entry_matches_name(dir, &entry.path(), name_str, m, windows)
+                });
+            let hg_dir = kind.is_dir()
+                && name_str.eq_ignore_ascii_case("store")
+                && entry_matches_name(dir, &entry.path(), name_str, "store", windows);
             hg_file || hg_dir
         }
         DirKind::Svn => {
             kind.is_file()
-                && ["wc.db", "entries"]
-                    .iter()
-                    .any(|m| entry_matches_name(dir, entry_path, name_str, m, windows))
+                && ["wc.db", "entries"].iter().any(|m| {
+                    name_str.eq_ignore_ascii_case(m)
+                        && entry_matches_name(dir, &entry.path(), name_str, m, windows)
+                })
         }
         DirKind::Other => false,
     }
 }
 
+/// Scans one directory, returning `true` when an effective model restriction is found and pushing
+/// child directories onto `out_queue` / `out_deferred`.
+fn scan_one_dir(
+    item: ScanItem,
+    unpruned: &Unpruned,
+    home: Option<&str>,
+    host: &Host,
+    out_queue: &mut Vec<ScanItem>,
+    out_deferred: &mut Vec<ScanItem>,
+) -> bool {
+    let ScanItem {
+        root_idx,
+        dir,
+        depth,
+        check_unmarked,
+        rule_only,
+    } = item;
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    let check_generated = depth > 0;
+    let dir_kind = if check_generated {
+        DirKind::of(&dir, host.windows)
+    } else {
+        DirKind::Other
+    };
+
+    let mut child_dirs: Vec<PathBuf> = Vec::new();
+    let mut marks_root = false;
+    let mut generated_or_vcs = false;
+
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            if !kind.is_symlink() && kind.is_dir() {
+                child_dirs.push(entry.path());
+            }
+            continue;
+        };
+
+        if name_str.starts_with('.') {
+            if name_str == PROJECT_FILE || name_str == LOCAL_FILE {
+                marks_root |= kind.is_file() || (kind.is_symlink() && entry.path().is_file());
+                continue;
+            }
+            if name_str.eq_ignore_ascii_case(PROJECT_FILE) {
+                let entry_path = entry.path();
+                let canonical = dir.join(PROJECT_FILE);
+                if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
+                    marks_root = true;
+                    continue;
+                }
+            } else if name_str.eq_ignore_ascii_case(LOCAL_FILE) {
+                let entry_path = entry.path();
+                let canonical = dir.join(LOCAL_FILE);
+                if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
+                    marks_root = true;
+                    continue;
+                }
+            } else if name_str == ".git" {
+                marks_root |= !kind.is_symlink() || entry.path().exists();
+                continue;
+            } else if name_str.eq_ignore_ascii_case(".git") {
+                let entry_path = entry.path();
+                let canonical = dir.join(".git");
+                if same_path_entry(&entry_path, &canonical)
+                    && (!kind.is_symlink() || canonical.exists())
+                {
+                    marks_root = true;
+                    continue;
+                }
+            }
+        }
+
+        if check_generated
+            && !generated_or_vcs
+            && is_generated_or_vcs_marker(&dir, &entry, name_str, kind, dir_kind, host.windows)
+        {
+            generated_or_vcs = true;
+        }
+
+        if !kind.is_symlink() && kind.is_dir() {
+            child_dirs.push(entry.path());
+        }
+    }
+
+    if depth > 0 && (marks_root || (check_unmarked && unpruned.matches_unmarked(&dir, home, host)))
+    {
+        let env = resolve(&dir, host);
+        if !env.models.filter.is_all()
+            && (!rule_only || unpruned.matches_rule_source(env.models.source.as_deref()))
+        {
+            return true;
+        }
+    }
+
+    let child_check = check_unmarked && !marks_root;
+    // Directories verified as caches (`CACHEDIR.TAG`), virtualenvs (`pyvenv.cfg`),
+    // package-manager `node_modules`, or `.hg`/`.svn` internals (without their own `.git`
+    // or `.hookah*.toml` root marker) are pruned unless a `[[project]]` rule can match
+    // below them, in which case they are only probed in `rule_only` mode.
+    if generated_or_vcs && !marks_root {
+        for sub in child_dirs {
+            if unpruned.allows_static(&sub, host.windows) {
+                out_queue.push(ScanItem {
+                    root_idx,
+                    dir: sub,
+                    depth: depth + 1,
+                    check_unmarked: child_check,
+                    rule_only: true,
+                });
+            } else if unpruned.has_dynamic {
+                out_deferred.push(ScanItem {
+                    root_idx,
+                    dir: sub,
+                    depth: depth + 1,
+                    check_unmarked: child_check,
+                    rule_only: true,
+                });
+            }
+        }
+    } else {
+        for sub in child_dirs {
+            out_queue.push(ScanItem {
+                root_idx,
+                dir: sub,
+                depth: depth + 1,
+                check_unmarked: child_check,
+                rule_only,
+            });
+        }
+    }
+    false
+}
+
+struct SharedQueues {
+    roots: Vec<RootQueue>,
+    next_root: usize,
+    active_workers: usize,
+    draining_deferred: bool,
+}
+
+impl SharedQueues {
+    fn has_normal(&self) -> bool {
+        self.roots.iter().any(|r| !r.queue.is_empty())
+    }
+
+    fn has_deferred(&self) -> bool {
+        self.roots.iter().any(|r| !r.deferred.is_empty())
+    }
+
+    fn pop_batch(&mut self, from_deferred: bool, max: usize, out: &mut Vec<ScanItem>) {
+        let len = self.roots.len();
+        if len == 0 {
+            return;
+        }
+        while out.len() < max {
+            let mut popped = false;
+            for _ in 0..len {
+                let idx = self.next_root % len;
+                self.next_root = (idx + 1) % len;
+                let item = if from_deferred {
+                    self.roots[idx].deferred.pop_front()
+                } else {
+                    self.roots[idx].queue.pop_front()
+                };
+                if let Some(item) = item {
+                    out.push(item);
+                    popped = true;
+                    break;
+                }
+            }
+            if !popped {
+                break;
+            }
+        }
+    }
+
+    fn push_all(&mut self, normal: &mut Vec<ScanItem>, deferred: &mut Vec<ScanItem>) {
+        for item in normal.drain(..) {
+            self.roots[item.root_idx].queue.push_back(item);
+        }
+        for item in deferred.drain(..) {
+            self.roots[item.root_idx].deferred.push_back(item);
+        }
+    }
+}
+
 fn scan_nested_model_filters(
-    scanners: &mut [RootScanner],
+    mut queues: Vec<RootQueue>,
+    unpruned: &[Unpruned],
     home: Option<&str>,
     host: &Host,
     deadline: Option<Instant>,
 ) -> TreeFilterScan {
+    // Run a short single-threaded round-robin BFS warmup so typical small workspaces and
+    // shallow multi-root filters finish with zero thread-spawn overhead.
+    const WARMUP_DIRS: usize = 64;
+    const BATCH_SIZE: usize = 16;
+
+    let mut out_queue = Vec::new();
+    let mut out_deferred = Vec::new();
     let mut visited = 0usize;
-    loop {
-        let mut progressed = false;
-        let use_deferred = scanners.iter().all(|s| s.queue.is_empty());
-        for scanner in scanners.iter_mut() {
-            let next = if use_deferred {
-                scanner.deferred.pop_front()
+    let mut next_root = 0usize;
+    let root_count = queues.len();
+
+    while visited < WARMUP_DIRS {
+        let use_deferred = queues.iter().all(|r| r.queue.is_empty());
+        let mut next = None;
+        for _ in 0..root_count {
+            let idx = next_root % root_count;
+            next_root = (idx + 1) % root_count;
+            let popped = if use_deferred {
+                queues[idx].deferred.pop_front()
             } else {
-                scanner.queue.pop_front()
+                queues[idx].queue.pop_front()
             };
-            let Some((dir, depth, check_unmarked, rule_only)) = next else {
-                continue;
+            if popped.is_some() {
+                next = popped;
+                break;
+            }
+        }
+        let Some(item) = next else {
+            return TreeFilterScan::None;
+        };
+        if let Some(limit) = deadline
+            && (visited & 0x3f) == 0
+            && Instant::now() >= limit
+        {
+            return TreeFilterScan::TimedOut;
+        }
+        visited += 1;
+        let root_idx = item.root_idx;
+        if scan_one_dir(
+            item,
+            &unpruned[root_idx],
+            home,
+            host,
+            &mut out_queue,
+            &mut out_deferred,
+        ) {
+            return TreeFilterScan::Found;
+        }
+        for child in out_queue.drain(..) {
+            queues[child.root_idx].queue.push_back(child);
+        }
+        for child in out_deferred.drain(..) {
+            queues[child.root_idx].deferred.push_back(child);
+        }
+    }
+
+    if let Some(limit) = deadline
+        && Instant::now() >= limit
+    {
+        return TreeFilterScan::TimedOut;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 8);
+
+    if workers <= 1 {
+        loop {
+            let use_deferred = queues.iter().all(|r| r.queue.is_empty());
+            let mut next = None;
+            for _ in 0..root_count {
+                let idx = next_root % root_count;
+                next_root = (idx + 1) % root_count;
+                let popped = if use_deferred {
+                    queues[idx].deferred.pop_front()
+                } else {
+                    queues[idx].queue.pop_front()
+                };
+                if popped.is_some() {
+                    next = popped;
+                    break;
+                }
+            }
+            let Some(item) = next else {
+                return TreeFilterScan::None;
             };
-            progressed = true;
             if let Some(limit) = deadline
-                && visited & 0xff == 0
+                && (visited & 0x3f) == 0
                 && Instant::now() >= limit
             {
                 return TreeFilterScan::TimedOut;
             }
             visited += 1;
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let check_generated = depth > 0;
-            let dir_kind = if check_generated {
-                DirKind::of(&dir, host.windows)
-            } else {
-                DirKind::Other
-            };
+            let root_idx = item.root_idx;
+            if scan_one_dir(
+                item,
+                &unpruned[root_idx],
+                home,
+                host,
+                &mut out_queue,
+                &mut out_deferred,
+            ) {
+                return TreeFilterScan::Found;
+            }
+            for child in out_queue.drain(..) {
+                queues[child.root_idx].queue.push_back(child);
+            }
+            for child in out_deferred.drain(..) {
+                queues[child.root_idx].deferred.push_back(child);
+            }
+        }
+    }
 
-            let mut child_dirs: Vec<PathBuf> = Vec::new();
-            let mut marks_root = false;
-            let mut generated_or_vcs = false;
+    let shared = Mutex::new(SharedQueues {
+        roots: queues,
+        next_root,
+        active_workers: 0,
+        draining_deferred: false,
+    });
+    let cv = Condvar::new();
+    let found = AtomicBool::new(false);
+    let timed_out = AtomicBool::new(false);
 
-            for entry in entries.flatten() {
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                let name = entry.file_name();
-                let entry_path = entry.path();
-                let Some(name_str) = name.to_str() else {
-                    if !kind.is_symlink() && kind.is_dir() {
-                        child_dirs.push(entry_path);
-                    }
-                    continue;
-                };
-
-                if name_str == PROJECT_FILE || name_str == LOCAL_FILE {
-                    marks_root |= entry_is_file(kind, &entry_path);
-                    continue;
-                }
-                if name_str.eq_ignore_ascii_case(PROJECT_FILE) {
-                    let canonical = dir.join(PROJECT_FILE);
-                    if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
-                        marks_root = true;
-                        continue;
-                    }
-                } else if name_str.eq_ignore_ascii_case(LOCAL_FILE) {
-                    let canonical = dir.join(LOCAL_FILE);
-                    if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
-                        marks_root = true;
-                        continue;
-                    }
-                } else if name_str == ".git" {
-                    marks_root |= !kind.is_symlink() || entry_path.exists();
-                    continue;
-                } else if name_str.eq_ignore_ascii_case(".git") {
-                    let canonical = dir.join(".git");
-                    if same_path_entry(&entry_path, &canonical)
-                        && (!kind.is_symlink() || canonical.exists())
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut batch = Vec::with_capacity(BATCH_SIZE);
+                let mut local_queue = Vec::new();
+                let mut local_deferred = Vec::new();
+                loop {
+                    batch.clear();
                     {
-                        marks_root = true;
-                        continue;
+                        let mut guard = shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        loop {
+                            if found.load(Ordering::Relaxed) || timed_out.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if guard.has_normal() {
+                                guard.draining_deferred = false;
+                                guard.pop_batch(false, BATCH_SIZE, &mut batch);
+                                guard.active_workers += 1;
+                                break;
+                            }
+                            if guard.draining_deferred && guard.has_deferred() {
+                                guard.pop_batch(true, BATCH_SIZE, &mut batch);
+                                guard.active_workers += 1;
+                                break;
+                            }
+                            if guard.active_workers == 0 {
+                                if guard.has_deferred() {
+                                    guard.draining_deferred = true;
+                                    guard.pop_batch(true, BATCH_SIZE, &mut batch);
+                                    guard.active_workers += 1;
+                                    cv.notify_all();
+                                    break;
+                                }
+                                cv.notify_all();
+                                return;
+                            }
+                            guard = cv
+                                .wait(guard)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    }
+
+                    let mut hit_found = false;
+                    let mut hit_timeout = false;
+                    for item in batch.drain(..) {
+                        if found.load(Ordering::Relaxed) || timed_out.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Some(limit) = deadline
+                            && Instant::now() >= limit
+                        {
+                            hit_timeout = true;
+                            break;
+                        }
+                        let root_idx = item.root_idx;
+                        if scan_one_dir(
+                            item,
+                            &unpruned[root_idx],
+                            home,
+                            host,
+                            &mut local_queue,
+                            &mut local_deferred,
+                        ) {
+                            hit_found = true;
+                            break;
+                        }
+                    }
+
+                    let mut guard = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.active_workers -= 1;
+                    if hit_found {
+                        found.store(true, Ordering::Relaxed);
+                        cv.notify_all();
+                        return;
+                    }
+                    if hit_timeout {
+                        timed_out.store(true, Ordering::Relaxed);
+                        cv.notify_all();
+                        return;
+                    }
+                    if !local_queue.is_empty() || !local_deferred.is_empty() {
+                        guard.push_all(&mut local_queue, &mut local_deferred);
+                        cv.notify_all();
+                    } else if guard.active_workers == 0 {
+                        cv.notify_all();
                     }
                 }
-
-                if check_generated
-                    && !generated_or_vcs
-                    && is_generated_or_vcs_marker(
-                        &dir,
-                        &entry_path,
-                        name_str,
-                        kind,
-                        dir_kind,
-                        host.windows,
-                    )
-                {
-                    generated_or_vcs = true;
-                }
-
-                if !kind.is_symlink() && kind.is_dir() {
-                    child_dirs.push(entry_path);
-                }
-            }
-
-            if depth > 0
-                && (marks_root
-                    || (check_unmarked && scanner.unpruned.matches_unmarked(&dir, home, host)))
-            {
-                let env = resolve(&dir, host);
-                if !env.models.filter.is_all()
-                    && (!rule_only
-                        || scanner
-                            .unpruned
-                            .matches_rule_source(env.models.source.as_deref()))
-                {
-                    return TreeFilterScan::Found;
-                }
-            }
-
-            let child_check = check_unmarked && !marks_root;
-            // Directories verified as caches (`CACHEDIR.TAG`), virtualenvs (`pyvenv.cfg`),
-            // package-manager `node_modules`, or `.hg`/`.svn` internals (without their own `.git`
-            // or `.hookah*.toml` root marker) are pruned unless a `[[project]]` rule can match
-            // below them, in which case they are only probed in `rule_only` mode.
-            if generated_or_vcs && !marks_root {
-                for sub in child_dirs {
-                    if scanner.unpruned.allows_static(&sub, host.windows) {
-                        scanner.queue.push_back((sub, depth + 1, child_check, true));
-                    } else if scanner.unpruned.has_dynamic {
-                        scanner
-                            .deferred
-                            .push_back((sub, depth + 1, child_check, true));
-                    }
-                }
-            } else {
-                for sub in child_dirs {
-                    scanner
-                        .queue
-                        .push_back((sub, depth + 1, child_check, rule_only));
-                }
-            }
+            });
         }
-        if !progressed {
-            return TreeFilterScan::None;
-        }
+    });
+
+    if found.load(Ordering::Relaxed) {
+        TreeFilterScan::Found
+    } else if timed_out.load(Ordering::Relaxed) {
+        TreeFilterScan::TimedOut
+    } else {
+        TreeFilterScan::None
     }
 }
 

@@ -2200,3 +2200,126 @@ fn cursor_and_antigravity_refresh_cached_model_on_excluded_mid_session_edit() {
         "model-less edit after artifact model switch must not reuse stale Gemini model"
     );
 }
+
+#[test]
+fn antigravity_pre_invocation_waiting_on_feedback_lock_does_not_overwrite_newer_model() {
+    let f = Fixture::new("agy-preinv-lock-race", CLEAN_LIB);
+    f.write(".hookah.toml", "models = [\"gemini-*\"]\n");
+
+    // Queue pending edit feedback and create the feedback lock file.
+    f.write("src/lib.rs", "pub fn answer()->i32{50}\n");
+    let first_edit = serde_json::json!({
+        "conversationId": "agy-lock-race",
+        "workspacePaths": [f.root],
+        "stepIdx": 1,
+        "modelName": "gemini-4-neon-low",
+        "toolCall": {"name": "edit_file", "args": {"Path": "src/lib.rs"}}
+    });
+    assert!(
+        f.hookah(&["hook", "antigravity"], &first_edit.to_string())
+            .status
+            .success()
+    );
+    assert_eq!(
+        f.read("src/lib.rs"),
+        "pub fn answer() -> i32 {\n    50\n}\n"
+    );
+
+    // Find and hold the Antigravity feedback lock so PreInvocation blocks after its initial write.
+    let lock_path = fs::read_dir(f.cache())
+        .unwrap()
+        .flatten()
+        .flat_map(|entry| fs::read_dir(entry.path()).into_iter().flatten().flatten())
+        .map(|entry| entry.path())
+        .find(|p| p.extension().is_some_and(|e| e == "lock"))
+        .expect("feedback lock file");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let before_payload = serde_json::json!({
+        "conversationId": "agy-lock-race",
+        "workspacePaths": [f.root],
+        "invocationNum": 1,
+        "modelName": "gemini-4-neon-low"
+    })
+    .to_string();
+    let mut pre_inv = Command::new(env!("CARGO_BIN_EXE_hookah"))
+        .args(["hook", "antigravity"])
+        .current_dir(&f.root)
+        .env("HOOKAH_CACHE_DIR", f.cache())
+        .env("HOOKAH_BASELINE_FOREGROUND", "1")
+        .env("HOOKAH_CONFIG", f.cache().join("no-user-config.toml"))
+        .env_remove("HOOKAH_MODELS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pre_inv
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(before_payload.as_bytes())
+        .unwrap();
+
+    // Wait until PreInvocation has recorded Gemini and reached the feedback lock.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !f.has_session_model_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for PreInvocation to write initial session-model file"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // While PreInvocation is still blocked on the feedback lock, a newer artifact edit reports
+    // Claude and updates the cached session model.
+    let artifact_edit = serde_json::json!({
+        "conversationId": "agy-lock-race",
+        "workspacePaths": [f.root],
+        "stepIdx": 2,
+        "modelName": "claude-opus-4-6",
+        "toolCall": {
+            "name": "write_to_file",
+            "args": {"TargetFile": "plan.md", "IsArtifact": true}
+        }
+    });
+    assert!(
+        f.hookah(&["hook", "antigravity"], &artifact_edit.to_string())
+            .status
+            .success()
+    );
+
+    // Release the lock and let the older PreInvocation finish delivering feedback.
+    drop(lock_file);
+    let out = pre_inv.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Re-read"),
+        "PreInvocation should still deliver queued feedback: {stdout}"
+    );
+
+    // The next model-less edit must see Claude (not stale Gemini) and skip formatting.
+    f.write("src/lib.rs", "pub fn answer()->i32{51}\n");
+    let modelless_edit = serde_json::json!({
+        "conversationId": "agy-lock-race",
+        "workspacePaths": [f.root],
+        "stepIdx": 3,
+        "toolCall": {"name": "edit_file", "args": {"Path": "src/lib.rs"}}
+    });
+    assert!(
+        f.hookah(&["hook", "antigravity"], &modelless_edit.to_string())
+            .status
+            .success()
+    );
+    assert_eq!(
+        f.read("src/lib.rs"),
+        "pub fn answer()->i32{51}\n",
+        "older PreInvocation must not overwrite newer Claude model after feedback lock release"
+    );
+}
