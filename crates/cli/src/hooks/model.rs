@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hookah_adapters::config::env::{
-    Host, has_global_model_filter, has_model_filter_in_tree_until, resolve,
+    Host, TreeFilterScan, has_global_model_filter, has_model_filter_in_trees_until, resolve,
 };
 use hookah_adapters::store::session_model;
 use hookah_application::EditRequest;
@@ -73,15 +73,17 @@ impl<'a> ModelGate<'a> {
         self.any_allowed.get()
     }
 
-    /// True if `dir` itself or any nested project/user config below `dir` currently restricts
-    /// models (independent of `StartSession`'s baseline discovery depth).
-    pub(crate) fn workspace_has_filter(&self, dir: &Path) -> bool {
-        self.workspace_has_filter_until(dir, None)
-    }
-
-    /// Like [`Self::workspace_has_filter`], bounded by an optional wall-clock `deadline`.
-    pub(crate) fn workspace_has_filter_until(&self, dir: &Path, deadline: Option<Instant>) -> bool {
-        self.any_restricted.get() || has_model_filter_in_tree_until(dir, &self.host, deadline)
+    /// Scans `roots` for an effective model restriction, bounded by an optional `deadline`.
+    pub(crate) fn workspaces_have_filter_until(
+        &self,
+        roots: &[PathBuf],
+        deadline: Option<Instant>,
+    ) -> TreeFilterScan {
+        if self.any_restricted.get() {
+            TreeFilterScan::Found
+        } else {
+            has_model_filter_in_trees_until(roots, &self.host, deadline)
+        }
     }
 
     /// True if at least one `allows` check on this gate encountered a restricted model filter.
@@ -198,7 +200,10 @@ pub(crate) fn record_session_model(
         if dirs.is_empty() {
             gate.has_global_filter()
         } else {
-            dirs.iter().any(|dir| gate.workspace_has_filter(dir))
+            matches!(
+                gate.workspaces_have_filter_until(&dirs, None),
+                TreeFilterScan::Found
+            )
         }
     };
     if should_record {
@@ -289,9 +294,10 @@ pub(crate) fn record_antigravity_model_until(
     };
     let should_update_existing = session_model::exists("antigravity", session);
     if should_update_existing
-        || roots
-            .iter()
-            .any(|root| gate.workspace_has_filter_until(root, deadline))
+        || matches!(
+            gate.workspaces_have_filter_until(roots, deadline),
+            TreeFilterScan::Found | TreeFilterScan::TimedOut
+        )
     {
         session_model::record(
             "antigravity",

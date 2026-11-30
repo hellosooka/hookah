@@ -2149,4 +2149,54 @@ fn cursor_and_antigravity_refresh_cached_model_on_excluded_mid_session_edit() {
         "pub fn answer()->i32{48}\n",
         "Antigravity model-less edit must not reuse stale Gemini model"
     );
+
+    // Antigravity artifact edits (`IsArtifact: true`, parsed as `Event::Ignore`) carrying a
+    // model change also refresh the existing session record.
+    let a_art = Fixture::new("agy-artifact-switch", CLEAN_LIB);
+    a_art.write(".hookah.toml", "models = [\"gemini-*\"]\n");
+    let a_art_start = serde_json::json!({
+        "conversationId": "agy-artifact",
+        "workspacePaths": [a_art.root],
+        "modelName": "gemini-4-neon-low"
+    });
+    assert!(
+        a_art
+            .hookah(&["hook", "antigravity"], &a_art_start.to_string())
+            .status
+            .success()
+    );
+    let a_artifact_edit = serde_json::json!({
+        "conversationId": "agy-artifact",
+        "workspacePaths": [a_art.root],
+        "stepIdx": 1,
+        "modelName": "claude-opus-4-6",
+        "toolCall": {
+            "name": "write_to_file",
+            "args": {"TargetFile": "plan.md", "IsArtifact": true}
+        }
+    });
+    assert!(
+        a_art
+            .hookah(&["hook", "antigravity"], &a_artifact_edit.to_string())
+            .status
+            .success()
+    );
+    a_art.write("src/lib.rs", "pub fn answer()->i32{49}\n");
+    let a_after_artifact = serde_json::json!({
+        "conversationId": "agy-artifact",
+        "workspacePaths": [a_art.root],
+        "stepIdx": 2,
+        "toolCall": {"name": "edit_file", "args": {"Path": "src/lib.rs"}}
+    });
+    assert!(
+        a_art
+            .hookah(&["hook", "antigravity"], &a_after_artifact.to_string())
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(a_art.path("src/lib.rs")).unwrap(),
+        "pub fn answer()->i32{49}\n",
+        "model-less edit after artifact model switch must not reuse stale Gemini model"
+    );
 }

@@ -537,9 +537,11 @@ fn run_harness(name: &str, harness: &dyn Harness, stdin: &str, limit: usize) -> 
     };
     let invocation = parsed.invocation.canonical();
     let gate = hooks::model::ModelGate::new(name, &parsed.model);
+    // Record/refresh the active session model at event arrival so slow checks on an older edit
+    // cannot overwrite a newer model change that arrives while they run.
+    hooks::model::record_session_model(name, &invocation, &parsed.model, &gate);
     let invocation = hooks::model::filter_edits(invocation, &gate);
     let outcome = run_invocation(&invocation, limit, &gate);
-    hooks::model::record_session_model(name, &invocation, &parsed.model, &gate);
     harness.render(&invocation, &outcome)
 }
 

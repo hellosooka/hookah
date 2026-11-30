@@ -13,7 +13,7 @@ use crate::{run_invocation, warning};
 
 /// Maximum time `PreInvocation` spends scanning a workspace for nested `models` filters before
 /// delivering pending edit feedback, keeping well inside Antigravity's 5 s hook timeout.
-const BEFORE_MODEL_SCAN_BUDGET: Duration = Duration::from_millis(2_000);
+const BEFORE_MODEL_SCAN_BUDGET: Duration = Duration::from_millis(3_500);
 
 /// Outcome of peeking pending Antigravity edit feedback for `hookah config --hook antigravity`.
 pub(crate) enum BeforeModelScopes {
@@ -42,6 +42,7 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
         Err(error) => return warning(error.to_string()),
     };
     let Some(root) = payload.roots.first() else {
+        model::refresh_antigravity_model(&payload.model);
         return if matches!(payload.event, Event::Stop { .. }) {
             antigravity::stop(None)
         } else {
@@ -52,13 +53,13 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
     let feedback = || HookFeedback::antigravity(root, &payload.session);
     match payload.event {
         Event::Start => {
+            model::record_antigravity_model(&payload.roots, &payload.model, &gate, false);
             let mut response = antigravity::acknowledge();
             for root in &payload.roots {
                 let invocation =
                     Invocation::Start(StartRequest::new(root.clone(), &payload.session));
                 antigravity::warn(&mut response, &run_invocation(&invocation, limit, &gate));
             }
-            model::record_antigravity_model(&payload.roots, &payload.model, &gate, false);
             response
         }
         Event::Edit(request) => {
@@ -102,6 +103,7 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
             response
         }
         Event::Stop { eligible: true } => {
+            model::record_antigravity_model(&payload.roots, &payload.model, &gate, true);
             let outcomes = payload
                 .roots
                 .iter()
@@ -115,7 +117,6 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
                     run_invocation(&invocation, limit, &gate)
                 })
                 .collect();
-            model::record_antigravity_model(&payload.roots, &payload.model, &gate, true);
             let outcome = merge_outcomes(outcomes, limit);
             let report = blocking_report(&outcome);
             if report.is_none() && !gate.any_allowed() {
@@ -141,7 +142,10 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
             model::record_antigravity_model(&payload.roots, &payload.model, &gate, true);
             antigravity::stop(None)
         }
-        Event::Ignore => antigravity::acknowledge(),
+        Event::Ignore => {
+            model::refresh_antigravity_model(&payload.model);
+            antigravity::acknowledge()
+        }
     }
 }
 
