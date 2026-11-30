@@ -193,6 +193,7 @@ fn record_in_at(
         return;
     }
     let path = record_file(dir, harness, session);
+    // Lock-free fast path avoids reading a large transcript when already superseded.
     if only_if_absent {
         if path.exists() {
             return;
@@ -202,6 +203,8 @@ fn record_in_at(
     {
         return;
     }
+    // Read the transcript before acquiring the per-session lock so slow I/O cannot block
+    // concurrent writers; `write_record_serialized` re-checks the timestamp under the lock.
     let transcript_model_offset =
         transcript_path.and_then(|p| match transcript::latest_model_state(p) {
             transcript::TranscriptRead::Found(entry) => Some(entry.end_offset),
@@ -209,25 +212,15 @@ fn record_in_at(
             transcript::TranscriptRead::Unreadable => None,
         });
     let at_ms = arrival_ns / 1_000_000;
-    let _ = if only_if_absent {
-        write_record_if_absent(
-            &path,
-            model,
-            at_ms,
-            Some(arrival_ns),
-            from_switch,
-            transcript_model_offset,
-        )
-    } else {
-        write_record_full(
-            &path,
-            model,
-            at_ms,
-            Some(arrival_ns),
-            from_switch,
-            transcript_model_offset,
-        )
-    };
+    let _ = write_record_serialized(
+        &path,
+        model,
+        at_ms,
+        arrival_ns,
+        from_switch,
+        transcript_model_offset,
+        only_if_absent,
+    );
 }
 
 /// Resolves the model for a hook event that did not include `model` directly.
@@ -370,31 +363,13 @@ fn write_record(
     from_switch: bool,
     transcript_model_offset: Option<u64>,
 ) -> std::io::Result<()> {
-    write_record_full(
-        path,
-        model,
-        at_ms,
-        None,
-        from_switch,
-        transcript_model_offset,
-    )
-}
-
-fn write_record_full(
-    path: &Path,
-    model: &str,
-    at_ms: u128,
-    at_ns: Option<u128>,
-    from_switch: bool,
-    transcript_model_offset: Option<u64>,
-) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let record = Record {
         model: model.to_owned(),
         at_ms,
-        at_ns,
+        at_ns: None,
         from_switch,
         transcript_model_offset,
     };
@@ -407,40 +382,65 @@ fn write_record_full(
     saved
 }
 
-fn write_record_if_absent(
+fn write_record_serialized(
     path: &Path,
     model: &str,
     at_ms: u128,
-    at_ns: Option<u128>,
+    arrival_ns: u128,
     from_switch: bool,
     transcript_model_offset: Option<u64>,
+    only_if_absent: bool,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    if only_if_absent {
+        if path.exists() {
+            return Ok(());
+        }
+    } else if let Some(existing) = read_record(path)
+        && existing.timestamp_ns() > arrival_ns
+    {
+        return Ok(());
+    }
     let record = Record {
         model: model.to_owned(),
         at_ms,
-        at_ns,
+        at_ns: Some(arrival_ns),
         from_switch,
         transcript_model_offset,
     };
     let bytes = serde_json::to_vec(&record)?;
     let tmp = temp_path(path);
-    let saved = fs::write(&tmp, &bytes).and_then(|()| match fs::hard_link(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(_) => match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(mut file) => file.write_all(&bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e),
-        },
+    let saved = fs::write(&tmp, &bytes).and_then(|()| {
+        if only_if_absent {
+            match fs::hard_link(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(_) => match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                {
+                    Ok(mut file) => file.write_all(&bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    Err(e) => Err(e),
+                },
+            }
+        } else {
+            fs::rename(&tmp, path)
+        }
     });
-    let _ = fs::remove_file(tmp);
+    if saved.is_err() || only_if_absent {
+        let _ = fs::remove_file(&tmp);
+    }
     saved
 }
 
@@ -815,6 +815,73 @@ mod tests {
             .map(|r| r.model)
             .as_deref(),
             Some("gemini-4-neon-low")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_writer_survives_older_writer_delayed_after_precheck_and_transcript_read() {
+        let dir = scratch("transcript-race");
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let transcript = dir.join("big.jsonl");
+        let mut big = String::with_capacity(2 * 1024 * 1024);
+        let line = concat!(
+            r#"{"type":"user","message":{"role":"user","content":"padding-padding-padding-padding-padding-padding"}}"#,
+            "\n"
+        );
+        while big.len() < 2 * 1024 * 1024 {
+            big.push_str(line);
+        }
+        fs::write(&transcript, &big).unwrap();
+
+        // Hold the per-session lock so the older writer passes its lock-free pre-check and reads
+        // the 2 MiB transcript, then blocks right before the serialized timestamp re-check.
+        let rec_path = record_file(&sessions, "antigravity", "ses-transcript-race");
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(rec_path.with_extension("lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let sessions_bg = sessions.clone();
+        let transcript_bg = transcript.clone();
+        let older = std::thread::spawn(move || {
+            record_in_at(
+                &sessions_bg,
+                "antigravity",
+                "ses-transcript-race",
+                "gemini-4-neon-low",
+                1_000_000_000,
+                true,
+                Some(&transcript_bg),
+                false,
+            );
+        });
+
+        // Give the older thread time to pass the empty-cache pre-check and finish reading the
+        // transcript so it is waiting on the per-session lock, then publish a newer Claude record.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        write_record(&rec_path, "claude-opus-4-6", 2_000, true, None).unwrap();
+        drop(lock_file);
+        older.join().unwrap();
+
+        assert_eq!(
+            resolve_in(
+                Some(&sessions),
+                "antigravity",
+                Some("ses-transcript-race"),
+                None,
+                true,
+            )
+            .map(|r| r.model)
+            .as_deref(),
+            Some("claude-opus-4-6"),
+            "older writer must re-check timestamp under the per-session lock after transcript I/O"
         );
 
         let _ = fs::remove_dir_all(&dir);

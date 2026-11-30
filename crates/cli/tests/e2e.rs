@@ -2266,9 +2266,19 @@ fn antigravity_pre_invocation_waiting_on_feedback_lock_does_not_overwrite_newer_
         .write_all(before_payload.as_bytes())
         .unwrap();
 
-    // Wait until PreInvocation has recorded Gemini and reached the feedback lock.
+    // Wait until PreInvocation has recorded Gemini (the `.json` record, not just the `.lock` file)
+    // and reached the feedback lock.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !f.has_session_model_file() {
+    while !fs::read_dir(f.cache())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with("session-model-") && s.ends_with(".json")
+        })
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "timed out waiting for PreInvocation to write initial session-model file"

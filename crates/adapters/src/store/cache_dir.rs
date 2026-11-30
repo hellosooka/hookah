@@ -123,13 +123,13 @@ fn is_project_dir_name(name: &std::ffi::OsStr) -> bool {
     })
 }
 
-/// True for `session-model-<16 lowercase hex digits>.json`, the flat filenames written directly
-/// inside `<hookah cache>/` by `session_model` (with no intermediate directory to swap for a
-/// symlink between purge planning and deletion).
+/// True for `session-model-<16 lowercase hex digits>.{json,lock}`, the flat filenames written
+/// directly inside `<hookah cache>/` by `session_model` (with no intermediate directory to swap
+/// for a symlink between purge planning and deletion).
 fn is_session_model_file(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .and_then(|n| n.strip_prefix(SESSION_MODEL_PREFIX))
-        .and_then(|n| n.strip_suffix(".json"))
+        .and_then(|n| n.strip_suffix(".json").or_else(|| n.strip_suffix(".lock")))
         .is_some_and(|stem| {
             stem.len() == 16 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
@@ -452,7 +452,9 @@ mod tests {
             r#"{"model":"gpt-5"}"#,
         )
         .unwrap();
+        fs::write(base.join("session-model-0123456789abcdef.lock"), "").unwrap();
         fs::write(base.join("session-model-keep.json"), "user file").unwrap();
+        fs::write(base.join("session-model-keep.lock"), "user lock").unwrap();
         fs::write(base.join("aaaaaaaaaaaaaaaa"), "a file named like a project").unwrap();
         fs::write(base.join("notes.txt"), "mine").unwrap();
         let purge = purge_in(base.clone(), true);
@@ -462,6 +464,7 @@ mod tests {
                 base.join("0123456789abcdef"),
                 base.join("fedcba9876543210"),
                 base.join("session-model-0123456789abcdef.json"),
+                base.join("session-model-0123456789abcdef.lock"),
                 base.join("update")
             ]
         );
@@ -469,7 +472,9 @@ mod tests {
         assert!(base.join("notes.txt").is_file());
         assert!(base.join("sessions/notes.txt").is_file());
         assert!(base.join("session-model-keep.json").is_file());
+        assert!(base.join("session-model-keep.lock").is_file());
         assert!(!base.join("session-model-0123456789abcdef.json").exists());
+        assert!(!base.join("session-model-0123456789abcdef.lock").exists());
         assert!(base.join("0123456789abcde").is_dir());
         assert!(base.join("0123456789abcdeg").is_dir());
         assert!(base.join("aaaaaaaaaaaaaaaa").is_file());
